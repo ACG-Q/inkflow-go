@@ -5,12 +5,18 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -231,6 +237,43 @@ func TestDeleteTemplate(t *testing.T) {
 	}
 }
 
+func TestListTemplatesIncludesBgImage(t *testing.T) {
+	db := setupDB(t)
+	db.Exec("INSERT INTO templates (name, bg_image) VALUES ('with-cover', 'bg_images/3/bg.png')")
+	db.Exec("INSERT INTO templates (name) VALUES ('no-cover')")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/templates?page=1&page_size=10", nil)
+
+	ListTemplatesHandler(db)(c)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Data struct {
+			Items []struct {
+				Name    string `json:"name"`
+				BgImage string `json:"bg_image"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	covers := map[string]string{}
+	for _, item := range res.Data.Items {
+		covers[item.Name] = item.BgImage
+	}
+	if covers["with-cover"] != "bg_images/3/bg.png" {
+		t.Errorf("expected bg_image to be returned, got %q", covers["with-cover"])
+	}
+	if _, ok := covers["no-cover"]; !ok || covers["no-cover"] != "" {
+		t.Errorf("expected empty bg_image for template without cover, got %q", covers["no-cover"])
+	}
+}
+
 func TestListTemplates(t *testing.T) {
 	db := setupDB(t)
 	db.Exec("INSERT INTO templates (name) VALUES ('a')")
@@ -257,6 +300,242 @@ func TestListTemplates(t *testing.T) {
 	}
 }
 
+func TestSignConcurrentIdenticalRequestsCreateSingleRecord(t *testing.T) {
+	db, bgDir, outDir := setupSignTest(t)
+	body := `{"fields_data":{"name":"same"}}`
+	const workers = 8
+
+	var wg sync.WaitGroup
+	results := make([]*httptest.ResponseRecorder, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = invokeSign(db, bgDir, outDir, body)
+		}(i)
+	}
+	wg.Wait()
+
+	var firstRecordID, firstImageURL string
+	for i, w := range results {
+		if w.Code != 200 {
+			t.Fatalf("worker %d expected 200, got %d: %s", i, w.Code, w.Body.String())
+		}
+		var res map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		data := res["data"].(map[string]interface{})
+		recordID := strconv.FormatInt(int64(data["record_id"].(float64)), 10)
+		imageURL := data["image_url"].(string)
+		if i == 0 {
+			firstRecordID, firstImageURL = recordID, imageURL
+			continue
+		}
+		if recordID != firstRecordID || imageURL != firstImageURL {
+			t.Errorf("worker %d returned record %s/%s, want %s/%s", i, recordID, imageURL, firstRecordID, firstImageURL)
+		}
+	}
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE deleted_at IS NULL").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Errorf("expected 1 signing record, got %d", count)
+	}
+	files, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 {
+		t.Errorf("expected 1 output file, got %d", len(files))
+	}
+}
+
+func TestSignConcurrentDifferentContentCreatesDistinctFiles(t *testing.T) {
+	db, bgDir, outDir := setupSignTest(t)
+	bodies := []string{`{"fields_data":{"name":"alpha"}}`, `{"fields_data":{"name":"beta"}}`}
+
+	var wg sync.WaitGroup
+	results := make([]*httptest.ResponseRecorder, len(bodies))
+	for i, body := range bodies {
+		wg.Add(1)
+		go func(idx int, payload string) {
+			defer wg.Done()
+			results[idx] = invokeSign(db, bgDir, outDir, payload)
+		}(i, body)
+	}
+	wg.Wait()
+
+	urls := map[string]bool{}
+	for i, w := range results {
+		if w.Code != 200 {
+			t.Fatalf("request %d expected 200, got %d: %s", i, w.Code, w.Body.String())
+		}
+		var res map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		urls[res["data"].(map[string]interface{})["image_url"].(string)] = true
+	}
+	if len(urls) != 2 {
+		t.Errorf("expected 2 distinct image URLs, got %d", len(urls))
+	}
+	files, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Errorf("expected 2 output files, got %d", len(files))
+	}
+}
+
+func TestSignWithRecordIDUpdatesExistingRecord(t *testing.T) {
+	db, bgDir, outDir := setupSignTest(t)
+	first := invokeSign(db, bgDir, outDir, `{"fields_data":{"name":"first"}}`)
+	if first.Code != 200 {
+		t.Fatalf("first sign expected 200, got %d: %s", first.Code, first.Body.String())
+	}
+	var firstRes map[string]interface{}
+	json.Unmarshal(first.Body.Bytes(), &firstRes)
+	firstData := firstRes["data"].(map[string]interface{})
+	recordID := int64(firstData["record_id"].(float64))
+	oldURL := firstData["image_url"].(string)
+
+	second := invokeSign(db, bgDir, outDir, fmt.Sprintf(`{"fields_data":{"name":"second"},"record_id":%d}`, recordID))
+	if second.Code != 200 {
+		t.Fatalf("second sign expected 200, got %d: %s", second.Code, second.Body.String())
+	}
+	var secondRes map[string]interface{}
+	json.Unmarshal(second.Body.Bytes(), &secondRes)
+	secondData := secondRes["data"].(map[string]interface{})
+	if int64(secondData["record_id"].(float64)) != recordID {
+		t.Errorf("expected record_id %d, got %v", recordID, secondData["record_id"])
+	}
+	newURL := secondData["image_url"].(string)
+	if newURL == oldURL {
+		t.Errorf("expected new image URL on update, both were %s", newURL)
+	}
+
+	var count int
+	db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE deleted_at IS NULL").Scan(&count)
+	if count != 1 {
+		t.Errorf("expected 1 signing record after update, got %d", count)
+	}
+	var fields string
+	db.QueryRow("SELECT fields_data FROM signing_records WHERE id = ?", recordID).Scan(&fields)
+	if !strings.Contains(fields, "second") {
+		t.Errorf("expected updated fields, got %s", fields)
+	}
+	files, _ := os.ReadDir(outDir)
+	if len(files) < 1 {
+		t.Errorf("expected output files to exist, got %d", len(files))
+	}
+	newName := strings.TrimPrefix(newURL, "/static/output/")
+	if _, err := os.Stat(filepath.Join(outDir, newName)); err != nil {
+		t.Errorf("expected new output file %s to exist: %v", newName, err)
+	}
+}
+
+func TestSignUsesRequiredFieldsAsUpdateKey(t *testing.T) {
+	db, bgDir, outDir := setupSignTest(t)
+	if _, err := db.Exec(`INSERT INTO template_controls (id, template_id, label, type, required) VALUES ('name', 1, '姓名', 'textbox', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO template_controls (id, template_id, label, type, required) VALUES ('note', 1, '备注', 'textbox', 0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	first := invokeSign(db, bgDir, outDir, `{"fields_data":{"name":"张三","note":"a"}}`)
+	if first.Code != 200 {
+		t.Fatalf("first sign expected 200, got %d: %s", first.Code, first.Body.String())
+	}
+	var firstRes map[string]interface{}
+	json.Unmarshal(first.Body.Bytes(), &firstRes)
+	firstID := int64(firstRes["data"].(map[string]interface{})["record_id"].(float64))
+
+	second := invokeSign(db, bgDir, outDir, `{"fields_data":{"name":"张三","note":"b"}}`)
+	if second.Code != 200 {
+		t.Fatalf("second sign expected 200, got %d: %s", second.Code, second.Body.String())
+	}
+	var secondRes map[string]interface{}
+	json.Unmarshal(second.Body.Bytes(), &secondRes)
+	secondID := int64(secondRes["data"].(map[string]interface{})["record_id"].(float64))
+	if secondID != firstID {
+		t.Errorf("same required fields should update record %d, got %d", firstID, secondID)
+	}
+
+	third := invokeSign(db, bgDir, outDir, `{"fields_data":{"name":"李四","note":"c"}}`)
+	if third.Code != 200 {
+		t.Fatalf("third sign expected 200, got %d: %s", third.Code, third.Body.String())
+	}
+	var thirdRes map[string]interface{}
+	json.Unmarshal(third.Body.Bytes(), &thirdRes)
+	thirdID := int64(thirdRes["data"].(map[string]interface{})["record_id"].(float64))
+	if thirdID == firstID {
+		t.Errorf("different required fields should create a new record")
+	}
+
+	var count int
+	db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE deleted_at IS NULL").Scan(&count)
+	if count != 2 {
+		t.Errorf("expected 2 signing records, got %d", count)
+	}
+	var fields string
+	db.QueryRow("SELECT fields_data FROM signing_records WHERE id = ?", firstID).Scan(&fields)
+	if !strings.Contains(fields, `"note":"b"`) {
+		t.Errorf("expected updated fields with note=b, got %s", fields)
+	}
+}
+
+func TestSignConcurrentDifferentDataSameTemplate(t *testing.T) {
+	db, bgDir, outDir := setupSignTest(t)
+	if _, err := db.Exec(`INSERT INTO template_controls (id, template_id, label, type, required) VALUES ('name', 1, '姓名', 'textbox', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	bodies := []string{`{"fields_data":{"name":"张三"}}`, `{"fields_data":{"name":"李四"}}`}
+
+	var wg sync.WaitGroup
+	results := make([]*httptest.ResponseRecorder, len(bodies))
+	for i, body := range bodies {
+		wg.Add(1)
+		go func(idx int, payload string) {
+			defer wg.Done()
+			results[idx] = invokeSign(db, bgDir, outDir, payload)
+		}(i, body)
+	}
+	wg.Wait()
+
+	ids := map[int64]bool{}
+	urls := map[string]bool{}
+	for i, w := range results {
+		if w.Code != 200 {
+			t.Fatalf("request %d expected 200, got %d: %s", i, w.Code, w.Body.String())
+		}
+		var res map[string]interface{}
+		json.Unmarshal(w.Body.Bytes(), &res)
+		data := res["data"].(map[string]interface{})
+		ids[int64(data["record_id"].(float64))] = true
+		urls[data["image_url"].(string)] = true
+	}
+	if len(ids) != 2 {
+		t.Errorf("expected 2 distinct records, got %d", len(ids))
+	}
+	if len(urls) != 2 {
+		t.Errorf("expected 2 distinct image URLs, got %d", len(urls))
+	}
+	var count int
+	db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE deleted_at IS NULL").Scan(&count)
+	if count != 2 {
+		t.Errorf("expected 2 signing records, got %d", count)
+	}
+	files, _ := os.ReadDir(outDir)
+	if len(files) != 2 {
+		t.Errorf("expected 2 output files, got %d", len(files))
+	}
+}
+
 func TestSignAndListRecords(t *testing.T) {
 	db := setupDB(t)
 	db.Exec("INSERT INTO templates (name, bg_image) VALUES ('sign-test', 'test/bg.png')")
@@ -273,6 +552,40 @@ func TestSignAndListRecords(t *testing.T) {
 	if w.Code != 500 {
 		t.Errorf("expected 500 (missing bg file), got %d: %s", w.Code, w.Body.String())
 	}
+}
+
+func setupSignTest(t *testing.T) (*sql.DB, string, string) {
+	t.Helper()
+	db := setupDB(t)
+	if _, err := db.Exec("INSERT INTO templates (name, bg_image) VALUES ('sign-test', '1/bg.png')"); err != nil {
+		t.Fatal(err)
+	}
+	bgDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bgDir, "1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	f, err := os.Create(filepath.Join(bgDir, "1", "bg.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	return db, bgDir, t.TempDir()
+}
+
+func invokeSign(db *sql.DB, bgDir, outDir, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest("POST", "/api/templates/1/sign", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	SignHandler(db, bgDir, outDir)(c)
+	return w
 }
 
 func TestDeleteRecord(t *testing.T) {
@@ -382,6 +695,19 @@ func TestExportTemplateNotFound(t *testing.T) {
 
 // --- Font handler tests ---
 
+func decodePage(t *testing.T, body []byte) map[string]interface{} {
+	t.Helper()
+	var res map[string]interface{}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	data, ok := res["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected page envelope, got %v", res["data"])
+	}
+	return data
+}
+
 func TestListFontsEmpty(t *testing.T) {
 	db := setupDB(t)
 	w := httptest.NewRecorder()
@@ -393,11 +719,13 @@ func TestListFontsEmpty(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var res map[string]interface{}
-	json.Unmarshal(w.Body.Bytes(), &res)
-	data := res["data"].([]interface{})
-	if len(data) != 0 {
-		t.Errorf("expected 0 fonts, got %d", len(data))
+	data := decodePage(t, w.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 0 {
+		t.Errorf("expected 0 fonts, got %d", len(items))
+	}
+	if data["total"].(float64) != 0 {
+		t.Errorf("expected total 0, got %v", data["total"])
 	}
 }
 
@@ -412,11 +740,72 @@ func TestListFontsWithData(t *testing.T) {
 
 	ListFontsHandler(db)(c)
 
-	var res map[string]interface{}
-	json.Unmarshal(w.Body.Bytes(), &res)
-	data := res["data"].([]interface{})
-	if len(data) != 2 {
-		t.Errorf("expected 2 fonts, got %d", len(data))
+	data := decodePage(t, w.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 2 {
+		t.Errorf("expected 2 fonts, got %d", len(items))
+	}
+	if data["total"].(float64) != 2 {
+		t.Errorf("expected total 2, got %v", data["total"])
+	}
+}
+
+func TestListFontsPaginates(t *testing.T) {
+	db := setupDB(t)
+	for _, name := range []string{"f1.ttf", "f2.ttf", "f3.ttf", "f4.ttf", "f5.ttf"} {
+		db.Exec("INSERT INTO fonts (filename, display_name, original_filename) VALUES (?, ?, ?)", name, name, name)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/fonts?page=2&page_size=2", nil)
+
+	ListFontsHandler(db)(c)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	data := decodePage(t, w.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 fonts on page 2, got %d", len(items))
+	}
+	if data["total"].(float64) != 5 {
+		t.Errorf("expected total 5, got %v", data["total"])
+	}
+	if data["page"].(float64) != 2 || data["page_size"].(float64) != 2 {
+		t.Errorf("expected page 2 / size 2, got %v / %v", data["page"], data["page_size"])
+	}
+
+	seen := map[string]bool{}
+	for _, raw := range items {
+		item := raw.(map[string]interface{})
+		seen[item["filename"].(string)] = true
+	}
+	if !seen["f2.ttf"] || !seen["f3.ttf"] {
+		t.Errorf("expected the next two fonts on page 2, got %v", seen)
+	}
+}
+
+func TestListFontsRejectsOutOfRangePageSize(t *testing.T) {
+	db := setupDB(t)
+	db.Exec("INSERT INTO fonts (filename) VALUES ('a.ttf')")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/fonts?page=-3&page_size=999", nil)
+
+	ListFontsHandler(db)(c)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	data := decodePage(t, w.Body.Bytes())
+	if data["page"].(float64) != 1 {
+		t.Errorf("expected page to clamp to 1, got %v", data["page"])
+	}
+	if data["page_size"].(float64) != 20 {
+		t.Errorf("expected page_size to fall back to 20, got %v", data["page_size"])
 	}
 }
 
@@ -431,11 +820,13 @@ func TestListFontsExcludesDeleted(t *testing.T) {
 
 	ListFontsHandler(db)(c)
 
-	var res map[string]interface{}
-	json.Unmarshal(w.Body.Bytes(), &res)
-	data := res["data"].([]interface{})
-	if len(data) != 1 {
-		t.Errorf("expected 1 active font, got %d", len(data))
+	data := decodePage(t, w.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 1 {
+		t.Errorf("expected 1 active font, got %d", len(items))
+	}
+	if data["total"].(float64) != 1 {
+		t.Errorf("expected total 1, got %v", data["total"])
 	}
 }
 

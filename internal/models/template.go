@@ -53,5 +53,6 @@ type TemplateWithHandwriting struct {
 type TemplateListItem struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
+	BgImage   string    `json:"bg_image"`
 	CreatedAt time.Time `json:"created_at"`
 }

@@ -42,7 +42,7 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 		}
 		db.QueryRow(countSQL, args...).Scan(&total)
 
-		dataSQL := "SELECT id, name, created_at FROM templates WHERE deleted_at IS NULL"
+		dataSQL := "SELECT id, name, COALESCE(bg_image,''), created_at FROM templates WHERE deleted_at IS NULL"
 		if keyword != "" {
 			dataSQL += " AND name LIKE ?"
 		}
@@ -61,7 +61,7 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 		items := []models.TemplateListItem{}
 		for rows.Next() {
 			var item models.TemplateListItem
-			rows.Scan(&item.ID, &item.Name, &item.CreatedAt)
+			rows.Scan(&item.ID, &item.Name, &item.BgImage, &item.CreatedAt)
 			items = append(items, item)
 		}
 		if err := rows.Err(); err != nil {

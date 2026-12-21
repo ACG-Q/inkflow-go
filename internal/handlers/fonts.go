@@ -86,9 +86,28 @@ func saveFont(db *sql.DB, fontsDir string, fh *multipart.FileHeader) saveFontOut
 	}}
 }
 
+// BREAKING CHANGE: /api/fonts now returns the paginated envelope
+// {items, total, page, page_size} instead of a bare array.
+// Clients must read data.items and may pass page / page_size query parameters.
 func ListFontsHandler(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		rows, err := db.Query("SELECT id, filename, COALESCE(display_name,''), COALESCE(original_filename,''), COALESCE(file_hash,''), created_at FROM fonts WHERE deleted_at IS NULL ORDER BY created_at DESC")
+		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+		pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+		if page < 1 {
+			page = 1
+		}
+		if pageSize < 1 || pageSize > 100 {
+			pageSize = 20
+		}
+		offset := (page - 1) * pageSize
+
+		var total int64
+		if err := db.QueryRow("SELECT COUNT(*) FROM fonts WHERE deleted_at IS NULL").Scan(&total); err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+
+		rows, err := db.Query("SELECT id, filename, COALESCE(display_name,''), COALESCE(original_filename,''), COALESCE(file_hash,''), created_at FROM fonts WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", pageSize, offset)
 		if err != nil {
 			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 			return
@@ -105,7 +124,7 @@ func ListFontsHandler(db *sql.DB) gin.HandlerFunc {
 			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 			return
 		}
-		Success(c, items)
+		Page(c, items, total, page, pageSize)
 	}
 }
 
