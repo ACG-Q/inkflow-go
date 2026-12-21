@@ -50,6 +50,26 @@ build.bat
 
 产物位于 `dist/` 目录。
 
+## 发布版本
+
+需要 Python 3、Go 1.25+ 和可推送的 Git 远端。
+
+```bash
+# 发布正式版本
+python scripts/release.py v0.1.0
+
+# 发布预览版本（推送 tag 后自动创建 pre-release）
+python scripts/release.py v0.2.0-beta.1
+
+# 仅预览更新后的版本号与 Release 正文
+python scripts/release.py v0.1.0 --dry-run
+
+# 覆盖自动汇总的更新内容
+python scripts/release.py v0.1.0 --notes-file RELEASE_NOTES.md
+```
+
+脚本会更新 `main.go` 中的版本号，运行 `go test ./...`，提交 `chore(release): vX.Y.Z`，创建包含 Release 正文的附注标签并推送 `master` 与标签。推送标签后由 `.github/workflows/build.yml` 自动构建多平台产物并创建 GitHub Release。
+
 ## CLI 用法
 
 ```

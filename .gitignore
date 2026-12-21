@@ -34,3 +34,7 @@ dist/
 # Frontend build artifacts
 frontend/dist/
 frontend/node_modules/
+
+# Python bytecode
+__pycache__/
+*.pyc

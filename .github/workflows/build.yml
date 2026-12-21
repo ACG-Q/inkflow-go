@@ -95,15 +95,28 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
 
+      - name: Extract release notes from tag
+        run: |
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release-body.md
+          if [ ! -s release-body.md ]; then
+            printf '## Inkflow %s\n' "${GITHUB_REF_NAME}" > release-body.md
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release-body.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/inkflow-linux-amd64/inkflow-linux-amd64
             dist/inkflow-linux-arm64/inkflow-linux-arm64
