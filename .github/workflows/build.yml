@@ -125,3 +125,11 @@ jobs:
             dist/inkflow-linux-armv6/inkflow-linux-armv6
             dist/inkflow-linux-386/inkflow-linux-386
             dist/inkflow-windows-amd64.exe/inkflow-windows-amd64.exe
+
+      - name: Sync release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --notes-file release-body.md
