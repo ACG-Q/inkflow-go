@@ -247,6 +247,44 @@ def read_custom_notes(args: argparse.Namespace) -> str | None:
     return None
 
 
+def submodule_paths() -> list[str]:
+    """Return configured git submodule paths from .gitmodules."""
+    result = run_git(
+        "config",
+        "--file",
+        ".gitmodules",
+        "--get-regexp",
+        r"^submodule\..*\.path$",
+        check=False,
+    )
+    if result.returncode != 0:
+        return []
+    paths: list[str] = []
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1]:
+            paths.append(parts[1])
+    return paths
+
+
+def ensure_submodules_pushed() -> None:
+    """Reject releases when a submodule commit is not reachable from any remote branch."""
+    for path in submodule_paths():
+        result = run_git("-C", path, "branch", "-r", "--contains", "HEAD", check=False)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise ReleaseError(f"无法检查子模块 {path} 的远端分支: {detail}")
+        if not result.stdout.strip():
+            raise ReleaseError(
+                f"子模块 {path} 存在未推送的提交，请先推送子模块后再发布"
+            )
+
+
+def create_annotated_tag(tag: str, body: str) -> None:
+    """Create an annotated tag with the body preserved verbatim as Markdown."""
+    run_git("tag", "-a", tag, "--cleanup=verbatim", "-m", body)
+
+
 def write_main_source(source: str) -> None:
     with MAIN_GO.open("w", encoding="utf-8", newline="") as handle:
         handle.write(source)
@@ -275,13 +313,14 @@ def release(args: argparse.Namespace) -> None:
         raise ReleaseError(f"当前分支为 {branch}，只能在 {RELEASE_BRANCH} 分支发布")
     if tag_exists(tag):
         raise ReleaseError(f"标签 {tag} 已存在")
+    ensure_submodules_pushed()
 
     main_status = run_git("status", "--porcelain", "--", "main.go").stdout.strip()
     if main_status:
         raise ReleaseError("main.go 存在未提交改动，请先处理后再发布")
 
     original_source = MAIN_GO.read_text(encoding="utf-8")
-    updated_source = update_main_version(original_source, version)
+    update_main_version(original_source, version)
 
     custom_notes = read_custom_notes(args)
     if custom_notes is not None:
@@ -311,7 +350,7 @@ def release(args: argparse.Namespace) -> None:
 
     run_git("add", "--", "main.go")
     run_git("commit", "-m", f"chore(release): {tag}", "--", "main.go")
-    run_git("tag", "-a", tag, "-m", body)
+    create_annotated_tag(tag, body)
 
     try:
         run_git("push", REMOTE, RELEASE_BRANCH)

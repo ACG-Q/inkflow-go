@@ -107,6 +107,7 @@ jobs:
 
       - name: Extract release notes from tag
         run: |
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release-body.md
           if [ ! -s release-body.md ]; then
             printf '## Inkflow %s\n' "${GITHUB_REF_NAME}" > release-body.md

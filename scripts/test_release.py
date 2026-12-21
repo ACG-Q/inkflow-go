@@ -1,6 +1,8 @@
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -114,6 +116,60 @@ class ReleaseBodyTests(unittest.TestCase):
         body = release.build_release_body("0.2.0-beta.1", True, "2026-12-21", "- 预览")
         self.assertIn("## Inkflow v0.2.0-beta.1", body)
         self.assertIn("- 发布类型：预览版本（Pre-release）", body)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_annotated_tag_preserves_markdown_headings(self):
+        with mock.patch.object(release, "run_git") as run_git:
+            release.create_annotated_tag("v0.1.0", "## Inkflow v0.1.0\n")
+        run_git.assert_called_once_with(
+            "tag",
+            "-a",
+            "v0.1.0",
+            "--cleanup=verbatim",
+            "-m",
+            "## Inkflow v0.1.0\n",
+        )
+
+    def test_submodule_paths_parses_git_config_output(self):
+        output = (
+            "submodule.frontend.path frontend\n"
+            "submodule.other.path third_party/other\n"
+        )
+        result = subprocess.CompletedProcess(["git"], 0, output, "")
+        with mock.patch.object(release, "run_git", return_value=result):
+            self.assertEqual(
+                release.submodule_paths(), ["frontend", "third_party/other"]
+            )
+
+    def test_submodule_paths_returns_empty_without_gitmodules(self):
+        result = subprocess.CompletedProcess(["git"], 1, "", "no such file")
+        with mock.patch.object(release, "run_git", return_value=result):
+            self.assertEqual(release.submodule_paths(), [])
+
+    def test_ensure_submodules_pushed_accepts_reachable_commit(self):
+        paths = subprocess.CompletedProcess(["git"], 0, "submodule.frontend.path frontend\n", "")
+        pushed = subprocess.CompletedProcess(["git"], 0, "  origin/master\n", "")
+        with mock.patch.object(release, "run_git", side_effect=[paths, pushed]) as run_git:
+            release.ensure_submodules_pushed()
+        self.assertEqual(
+            run_git.call_args_list[1],
+            mock.call("-C", "frontend", "branch", "-r", "--contains", "HEAD", check=False),
+        )
+
+    def test_ensure_submodules_pushed_rejects_unpushed_commit(self):
+        paths = subprocess.CompletedProcess(["git"], 0, "submodule.frontend.path frontend\n", "")
+        unpushed = subprocess.CompletedProcess(["git"], 0, "", "")
+        with mock.patch.object(release, "run_git", side_effect=[paths, unpushed]):
+            with self.assertRaisesRegex(release.ReleaseError, "未推送"):
+                release.ensure_submodules_pushed()
+
+    def test_ensure_submodules_pushed_rejects_git_error(self):
+        paths = subprocess.CompletedProcess(["git"], 0, "submodule.frontend.path frontend\n", "")
+        failed = subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository")
+        with mock.patch.object(release, "run_git", side_effect=[paths, failed]):
+            with self.assertRaisesRegex(release.ReleaseError, "无法检查子模块"):
+                release.ensure_submodules_pushed()
 
 
 if __name__ == "__main__":
