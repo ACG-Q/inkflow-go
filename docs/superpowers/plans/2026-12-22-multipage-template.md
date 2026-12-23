@@ -101,5 +101,5 @@
 
 - [x] 1. 启动后端与前端，准备含两页底图与控件的测试模板。
 - [x] 2. 使用 oil-ui 截图脚本截取编辑器、签署页、记录页桌面与移动视口，检查控制台、溢出、对比度与弹窗可达性。
-- [ ] 3. 按 `references/visual-review.md` 派发独立视觉评审，按 `references/ux-review.md` 走查主要路径，修复高优先级问题。（独立评审子 Agent 因免费额度限制失败，未完成；主 Agent 自检与修复记录见 `.oil-ui/multipage-workbench/REVIEW.md`）
+- [x] 3. 按 `references/visual-review.md` 派发独立视觉评审，按 `references/ux-review.md` 走查主要路径，修复高优先级问题。（独立评审与 UX 走查已完成，报告见 `.oil-ui/multipage-workbench/visual-review-report.md`、`.oil-ui/multipage-workbench/ux-review-report.md`；修复与复验记录见 `.oil-ui/multipage-workbench/REVIEW.md`）
 - [x] 4. 最终验证保存、刷新、读回、签署下载、记录预览，并汇总未完成项与证据路径。
