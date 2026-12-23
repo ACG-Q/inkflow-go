@@ -15,6 +15,18 @@ type Control struct {
 	Required    bool    `json:"required"`
 	PreviewText string  `json:"preview_text"`
 	CheckSize   int     `json:"check_size"`
+	PageID      int64   `json:"page_id,omitempty"`
+}
+
+type TemplatePage struct {
+	ID         int64     `json:"id"`
+	TemplateID int64     `json:"-"`
+	PageIndex  int       `json:"page_index"`
+	Name       string    `json:"name"`
+	BgImage    string    `json:"bg_image"`
+	Width      int       `json:"width"`
+	Height     int       `json:"height"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type ControlRow struct {
@@ -45,6 +57,7 @@ type Template struct {
 
 type TemplateWithHandwriting struct {
 	Template
+	Pages       []TemplatePage     `json:"pages"`
 	Controls    []Control          `json:"controls"`
 	Rules       []RuleRow          `json:"rules"`
 	Handwriting *HandwritingConfig `json:"handwriting,omitempty"`
@@ -54,5 +67,6 @@ type TemplateListItem struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
 	BgImage   string    `json:"bg_image"`
+	PageCount int       `json:"page_count"`
 	CreatedAt time.Time `json:"created_at"`
 }

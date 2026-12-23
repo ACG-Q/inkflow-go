@@ -25,10 +25,11 @@ import (
 )
 
 type SignRequest struct {
-	FieldsData    map[string]interface{}    `json:"fields_data"`
-	TextLayerData string                    `json:"text_layer_data"`
-	Handwriting   *models.HandwritingConfig `json:"handwriting,omitempty"`
-	RecordID      int64                     `json:"record_id,omitempty"`
+	FieldsData     map[string]interface{}    `json:"fields_data"`
+	TextLayerData  string                    `json:"text_layer_data"`
+	PageTextLayers map[string]string         `json:"page_text_layers,omitempty"`
+	Handwriting    *models.HandwritingConfig `json:"handwriting,omitempty"`
+	RecordID       int64                     `json:"record_id,omitempty"`
 }
 
 type signOutcome struct {
@@ -56,6 +57,11 @@ func signFlightKey(templateID int64, req SignRequest, fieldsJSON []byte) string 
 	h.Write(fieldsJSON)
 	h.Write([]byte{0})
 	h.Write([]byte(req.TextLayerData))
+	h.Write([]byte{0})
+	if len(req.PageTextLayers) > 0 {
+		pageLayersJSON, _ := json.Marshal(req.PageTextLayers)
+		h.Write(pageLayersJSON)
+	}
 	h.Write([]byte{0})
 	h.Write([]byte(strconv.FormatInt(req.RecordID, 10)))
 	return fmt.Sprintf("%d:%s", templateID, hex.EncodeToString(h.Sum(nil)))
@@ -205,73 +211,159 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 	}
 
-	if bgImage == "" {
+	fieldsJSON, _ := json.Marshal(req.FieldsData)
+
+	type signPage struct {
+		ID        int64
+		Index     int
+		BgImage   string
+		TextLayer string
+	}
+	var pages []signPage
+	dbPages, err := queryPages(db, id)
+	if err != nil {
+		return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+	}
+	if len(dbPages) > 0 {
+		hasBg := false
+		for _, p := range dbPages {
+			if p.BgImage != "" {
+				hasBg = true
+				break
+			}
+		}
+		if hasBg {
+			for i, p := range dbPages {
+				layer := ""
+				if req.PageTextLayers != nil {
+					if v, ok := req.PageTextLayers[strconv.FormatInt(p.ID, 10)]; ok {
+						layer = v
+					} else if v, ok := req.PageTextLayers[strconv.Itoa(i)]; ok {
+						layer = v
+					}
+				}
+				if layer == "" && i == 0 && req.TextLayerData != "" {
+					layer = req.TextLayerData
+				}
+				pages = append(pages, signPage{ID: p.ID, Index: i, BgImage: p.BgImage, TextLayer: layer})
+			}
+		}
+	}
+	if len(pages) == 0 {
+		if bgImage == "" {
+			return signOutcome{http.StatusBadRequest, 40002, "模板无背景图，请先上传", nil}
+		}
+		layer := req.TextLayerData
+		if layer == "" && req.PageTextLayers != nil {
+			if v, ok := req.PageTextLayers["0"]; ok {
+				layer = v
+			}
+		}
+		pages = []signPage{{Index: 0, BgImage: bgImage, TextLayer: layer}}
+	}
+	if pages[0].BgImage == "" {
 		return signOutcome{http.StatusBadRequest, 40002, "模板无背景图，请先上传", nil}
 	}
 
-	fieldsJSON, _ := json.Marshal(req.FieldsData)
-
-	bgPath := filepath.Join(bgImageDir, bgImage)
-	if _, err := os.Stat(bgPath); os.IsNotExist(err) {
-		altPath := filepath.Join(bgImageDir, strings.TrimPrefix(bgImage, "bg_images/"))
-		if _, err2 := os.Stat(altPath); os.IsNotExist(err2) {
-			return signOutcome{http.StatusInternalServerError, 50003, fmt.Sprintf("背景图文件不存在: %s", bgImage), nil}
+	resolveImagePath := func(bg string) (string, error) {
+		p := filepath.Join(bgImageDir, bg)
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
 		}
-		bgPath = altPath
+		alt := filepath.Join(bgImageDir, strings.TrimPrefix(bg, "bg_images/"))
+		if _, err := os.Stat(alt); err == nil {
+			return alt, nil
+		}
+		return "", fmt.Errorf("背景图文件不存在: %s", bg)
 	}
-
-	bgFile, err := os.Open(bgPath)
-	if err != nil {
-		return signOutcome{http.StatusInternalServerError, 50003, "背景图读取失败", nil}
-	}
-	defer bgFile.Close()
-
-	bgImg, err := png.Decode(bgFile)
-	if err != nil {
-		return signOutcome{http.StatusInternalServerError, 50003, "背景图解码失败", nil}
-	}
-
-	var textLayer image.Image
-	if req.TextLayerData != "" && strings.HasPrefix(req.TextLayerData, "data:image/png;base64,") {
-		b64Data := strings.TrimPrefix(req.TextLayerData, "data:image/png;base64,")
-		imgData, err := base64.StdEncoding.DecodeString(b64Data)
+	decodeTextLayer := func(dataURL string, bounds image.Rectangle) (image.Image, error) {
+		if dataURL == "" {
+			return image.NewRGBA(bounds), nil
+		}
+		if !strings.HasPrefix(dataURL, "data:image/png;base64,") {
+			return nil, fmt.Errorf("invalid prefix")
+		}
+		imgData, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, "data:image/png;base64,"))
 		if err != nil {
-			return signOutcome{http.StatusBadRequest, 40001, "文本图层数据无效", nil}
+			return nil, err
 		}
-		textLayer, err = png.Decode(strings.NewReader(string(imgData)))
+		layer, err := png.Decode(bytes.NewReader(imgData))
 		if err != nil {
-			return signOutcome{http.StatusBadRequest, 40001, "文本图层解码失败", nil}
+			return nil, err
 		}
-	} else {
-		textLayer = image.NewRGBA(bgImg.Bounds())
+		return layer, nil
 	}
-
-	bgRGBA := image.NewRGBA(bgImg.Bounds())
-	for y := bgImg.Bounds().Min.Y; y < bgImg.Bounds().Max.Y; y++ {
-		for x := bgImg.Bounds().Min.X; x < bgImg.Bounds().Max.X; x++ {
-			bgRGBA.Set(x, y, bgImg.At(x, y))
-		}
-	}
-
-	textRGBA := image.NewRGBA(bgImg.Bounds())
-	for y := textLayer.Bounds().Min.Y; y < textLayer.Bounds().Max.Y; y++ {
-		for x := textLayer.Bounds().Min.X; x < textLayer.Bounds().Max.X; x++ {
-			textRGBA.Set(x, y, textLayer.At(x, y))
-		}
-	}
-
-	finalImg := core.Compose(bgRGBA, textRGBA, id)
 
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return signOutcome{http.StatusInternalServerError, 50002, "输出目录创建失败", nil}
 	}
-	outFileName := uniqueOutputName(id)
-	outPath := filepath.Join(outputDir, outFileName)
-	if err := writePNGFile(outPath, finalImg); err != nil {
-		return signOutcome{http.StatusInternalServerError, 50002, "图片编码失败", nil}
+	baseName := uniqueOutputName(id)
+	outNames := make([]string, 0, len(pages))
+	outPaths := make([]string, 0, len(pages))
+	imageURLs := make([]string, 0, len(pages))
+	cleanupOutputs := func() {
+		for _, p := range outPaths {
+			os.Remove(p)
+		}
 	}
+	for i, page := range pages {
+		bgPath, err := resolveImagePath(page.BgImage)
+		if err != nil {
+			cleanupOutputs()
+			return signOutcome{http.StatusInternalServerError, 50003, err.Error(), nil}
+		}
+		bgFile, err := os.Open(bgPath)
+		if err != nil {
+			cleanupOutputs()
+			return signOutcome{http.StatusInternalServerError, 50003, "背景图读取失败", nil}
+		}
+		bgImg, err := png.Decode(bgFile)
+		bgFile.Close()
+		if err != nil {
+			cleanupOutputs()
+			return signOutcome{http.StatusInternalServerError, 50003, "背景图解码失败", nil}
+		}
+		textLayer, err := decodeTextLayer(page.TextLayer, bgImg.Bounds())
+		if err != nil {
+			cleanupOutputs()
+			if strings.Contains(err.Error(), "prefix") {
+				return signOutcome{http.StatusBadRequest, 40001, "文本图层数据无效", nil}
+			}
+			if page.TextLayer == "" {
+				return signOutcome{http.StatusBadRequest, 40001, "文本图层数据无效", nil}
+			}
+			return signOutcome{http.StatusBadRequest, 40001, "文本图层解码失败", nil}
+		}
 
-	imageURL := "/static/output/" + outFileName
+		bgRGBA := image.NewRGBA(bgImg.Bounds())
+		for y := bgImg.Bounds().Min.Y; y < bgImg.Bounds().Max.Y; y++ {
+			for x := bgImg.Bounds().Min.X; x < bgImg.Bounds().Max.X; x++ {
+				bgRGBA.Set(x, y, bgImg.At(x, y))
+			}
+		}
+		textRGBA := image.NewRGBA(bgImg.Bounds())
+		for y := textLayer.Bounds().Min.Y; y < textLayer.Bounds().Max.Y; y++ {
+			for x := textLayer.Bounds().Min.X; x < textLayer.Bounds().Max.X; x++ {
+				textRGBA.Set(x, y, textLayer.At(x, y))
+			}
+		}
+
+		finalImg := core.Compose(bgRGBA, textRGBA, id)
+		outFileName := baseName
+		if i > 0 {
+			outFileName = strings.TrimSuffix(baseName, ".png") + fmt.Sprintf("_p%d.png", i+1)
+		}
+		outPath := filepath.Join(outputDir, outFileName)
+		if err := writePNGFile(outPath, finalImg); err != nil {
+			cleanupOutputs()
+			return signOutcome{http.StatusInternalServerError, 50002, "图片编码失败", nil}
+		}
+		outNames = append(outNames, outFileName)
+		outPaths = append(outPaths, outPath)
+		imageURLs = append(imageURLs, "/static/output/"+outFileName)
+	}
+	imageURL := imageURLs[0]
+	imageURLsJSON, _ := json.Marshal(imageURLs)
 
 	lock := templateSignLock(id)
 	lock.Lock()
@@ -279,12 +371,12 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 
 	fieldIDs, err := requiredFieldIDs(db, id)
 	if err != nil {
-		os.Remove(outPath)
+		cleanupOutputs()
 		return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 	}
 	keyJSON, err := json.Marshal(requiredFieldKey(req.FieldsData, fieldIDs))
 	if err != nil {
-		os.Remove(outPath)
+		cleanupOutputs()
 		return signOutcome{http.StatusBadRequest, 40001, "参数校验失败", nil}
 	}
 
@@ -292,7 +384,7 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 	if updateID == 0 {
 		existingID, err := findRecordByRequiredKey(db, id, fieldIDs, keyJSON)
 		if err != nil {
-			os.Remove(outPath)
+			cleanupOutputs()
 			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 		}
 		updateID = existingID
@@ -304,33 +396,34 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		err = db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE id = ? AND template_id = ? AND deleted_at IS NULL",
 			updateID, id).Scan(&exists)
 		if err != nil {
-			os.Remove(outPath)
+			cleanupOutputs()
 			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 		}
 		if exists == 0 {
-			os.Remove(outPath)
+			cleanupOutputs()
 			return signOutcome{http.StatusNotFound, 40003, "资源不存在", nil}
 		}
-		_, err = db.Exec("UPDATE signing_records SET fields_data = ?, image_url = ?, ip_address = ? WHERE id = ? AND template_id = ? AND deleted_at IS NULL",
-			string(fieldsJSON), imageURL, ip, updateID, id)
+		_, err = db.Exec("UPDATE signing_records SET fields_data = ?, image_url = ?, image_urls = ?, ip_address = ? WHERE id = ? AND template_id = ? AND deleted_at IS NULL",
+			string(fieldsJSON), imageURL, string(imageURLsJSON), ip, updateID, id)
 		if err != nil {
-			os.Remove(outPath)
+			cleanupOutputs()
 			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 		}
 		recordID = updateID
 	} else {
-		result, err := db.Exec("INSERT INTO signing_records (template_id, fields_data, image_url, ip_address) VALUES (?, ?, ?, ?)",
-			id, string(fieldsJSON), imageURL, ip)
+		result, err := db.Exec("INSERT INTO signing_records (template_id, fields_data, image_url, image_urls, ip_address) VALUES (?, ?, ?, ?, ?)",
+			id, string(fieldsJSON), imageURL, string(imageURLsJSON), ip)
 		if err != nil {
-			os.Remove(outPath)
+			cleanupOutputs()
 			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
 		}
 		recordID, _ = result.LastInsertId()
 	}
 
 	return signOutcome{http.StatusOK, 0, "success", gin.H{
-		"record_id": recordID,
-		"image_url": imageURL,
+		"record_id":  recordID,
+		"image_url":  imageURL,
+		"image_urls": imageURLs,
 	}}
 }
 

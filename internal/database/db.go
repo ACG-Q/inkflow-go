@@ -50,11 +50,22 @@ func migrate() error {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			deleted_at DATETIME DEFAULT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS template_pages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+			page_index INTEGER NOT NULL DEFAULT 0,
+			name TEXT NOT NULL DEFAULT '',
+			bg_image TEXT NOT NULL DEFAULT '',
+			width INTEGER NOT NULL DEFAULT 800,
+			height INTEGER NOT NULL DEFAULT 1000,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
 		`CREATE TABLE IF NOT EXISTS signing_records (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			template_id INTEGER NOT NULL REFERENCES templates(id),
 			fields_data TEXT,
 			image_url TEXT,
+			image_urls TEXT NOT NULL DEFAULT '[]',
 			ip_address TEXT,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			deleted_at DATETIME DEFAULT NULL
@@ -85,6 +96,7 @@ func migrate() error {
 		`CREATE TABLE IF NOT EXISTS template_controls (
 			id             TEXT PRIMARY KEY,
 			template_id    INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+			page_id        INTEGER NOT NULL DEFAULT 0,
 			label          TEXT NOT NULL DEFAULT '',
 			type           TEXT NOT NULL DEFAULT 'textbox',
 			x              REAL DEFAULT 0,
@@ -138,6 +150,8 @@ func migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_tc_template_id ON template_controls(template_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_tr_template_id ON template_rules(template_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_tr_type ON template_rules(type)`,
+		`CREATE INDEX IF NOT EXISTS idx_template_pages_template_id ON template_pages(template_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_template_pages_order ON template_pages(template_id, page_index)`,
 	}
 	for _, t := range tables {
 		if _, err := DB.Exec(t); err != nil {
@@ -152,6 +166,51 @@ func migrate() error {
 		if _, err := DB.Exec("ALTER TABLE template_handwriting ADD COLUMN font_family TEXT DEFAULT 'sans-serif'"); err != nil {
 			return fmt.Errorf("migrate alter font_family: %w", err)
 		}
+	}
+
+	controlCols := []struct {
+		name string
+		sql  string
+	}{
+		{"page_id", "ALTER TABLE template_controls ADD COLUMN page_id INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, col := range controlCols {
+		colCount = 0
+		DB.QueryRow("SELECT COUNT(*) FROM pragma_table_info('template_controls') WHERE name=?", col.name).Scan(&colCount)
+		if colCount == 0 {
+			if _, err := DB.Exec(col.sql); err != nil {
+				return fmt.Errorf("migrate alter template_controls.%s: %w", col.name, err)
+			}
+		}
+	}
+
+	recordCols := []struct {
+		name string
+		sql  string
+	}{
+		{"image_urls", "ALTER TABLE signing_records ADD COLUMN image_urls TEXT NOT NULL DEFAULT '[]'"},
+	}
+	for _, col := range recordCols {
+		colCount = 0
+		DB.QueryRow("SELECT COUNT(*) FROM pragma_table_info('signing_records') WHERE name=?", col.name).Scan(&colCount)
+		if colCount == 0 {
+			if _, err := DB.Exec(col.sql); err != nil {
+				return fmt.Errorf("migrate alter signing_records.%s: %w", col.name, err)
+			}
+		}
+	}
+
+	// Backfill default pages for single-page templates created before multi-page support.
+	if _, err := DB.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height)
+		SELECT t.id, 0, '第 1 页', COALESCE(t.bg_image, ''), COALESCE(t.width, 800), COALESCE(t.height, 1000)
+		FROM templates t
+		WHERE NOT EXISTS (SELECT 1 FROM template_pages p WHERE p.template_id = t.id)`); err != nil {
+		return fmt.Errorf("migrate backfill template_pages: %w", err)
+	}
+	if _, err := DB.Exec(`UPDATE template_controls
+		SET page_id = (SELECT p.id FROM template_pages p WHERE p.template_id = template_controls.template_id ORDER BY p.page_index LIMIT 1)
+		WHERE page_id = 0 OR page_id IS NULL`); err != nil {
+		return fmt.Errorf("migrate backfill control page_id: %w", err)
 	}
 	return nil
 }

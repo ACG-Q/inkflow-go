@@ -2,12 +2,32 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"inkflow-go/internal/models"
 )
+
+func parseRecordImageURLs(raw, imageURL string) []string {
+	var urls []string
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &urls); err != nil {
+			urls = nil
+		}
+	}
+	filtered := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if u != "" {
+			filtered = append(filtered, u)
+		}
+	}
+	if len(filtered) == 0 && imageURL != "" {
+		filtered = append(filtered, imageURL)
+	}
+	return filtered
+}
 
 func ListRecordsHandler(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -47,7 +67,7 @@ func ListRecordsHandler(db *sql.DB) gin.HandlerFunc {
 		}
 		db.QueryRow(countSQL, args...).Scan(&total)
 
-		dataSQL := `SELECT sr.id, sr.template_id, COALESCE(t.name,''), COALESCE(sr.fields_data,'{}'), COALESCE(sr.image_url,''), COALESCE(sr.ip_address,''), sr.created_at 
+		dataSQL := `SELECT sr.id, sr.template_id, COALESCE(t.name,''), COALESCE(sr.fields_data,'{}'), COALESCE(sr.image_url,''), COALESCE(sr.image_urls,'[]'), COALESCE(sr.ip_address,''), sr.created_at 
 			FROM signing_records sr LEFT JOIN templates t ON sr.template_id = t.id WHERE sr.deleted_at IS NULL`
 		if templateID != "" {
 			dataSQL += " AND sr.template_id = ?"
@@ -73,7 +93,9 @@ func ListRecordsHandler(db *sql.DB) gin.HandlerFunc {
 		items := []models.SigningRecord{}
 		for rows.Next() {
 			var item models.SigningRecord
-			rows.Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &item.IP, &item.CreatedAt)
+			var imageURLsRaw string
+			rows.Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &imageURLsRaw, &item.IP, &item.CreatedAt)
+			item.ImageURLs = parseRecordImageURLs(imageURLsRaw, item.ImageURL)
 			items = append(items, item)
 		}
 		if err := rows.Err(); err != nil {
@@ -92,9 +114,10 @@ func GetRecordHandler(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		var item models.SigningRecord
-		err = db.QueryRow(`SELECT sr.id, sr.template_id, COALESCE(t.name,''), COALESCE(sr.fields_data,'{}'), COALESCE(sr.image_url,''), COALESCE(sr.ip_address,''), sr.created_at 
+		var imageURLsRaw string
+		err = db.QueryRow(`SELECT sr.id, sr.template_id, COALESCE(t.name,''), COALESCE(sr.fields_data,'{}'), COALESCE(sr.image_url,''), COALESCE(sr.image_urls,'[]'), COALESCE(sr.ip_address,''), sr.created_at 
 			FROM signing_records sr LEFT JOIN templates t ON sr.template_id = t.id WHERE sr.id = ? AND sr.deleted_at IS NULL`, id).
-			Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &item.IP, &item.CreatedAt)
+			Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &imageURLsRaw, &item.IP, &item.CreatedAt)
 		if err == sql.ErrNoRows {
 			Error(c, http.StatusNotFound, 40003, "资源不存在")
 			return
@@ -103,6 +126,7 @@ func GetRecordHandler(db *sql.DB) gin.HandlerFunc {
 			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 			return
 		}
+		item.ImageURLs = parseRecordImageURLs(imageURLsRaw, item.ImageURL)
 		Success(c, item)
 	}
 }

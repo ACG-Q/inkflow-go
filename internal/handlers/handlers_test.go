@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -36,10 +38,11 @@ func setupDB(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 	migrate := []string{
 		`CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '未命名模板', bg_image TEXT, width INTEGER DEFAULT 800, height INTEGER DEFAULT 1000, config_json TEXT NOT NULL DEFAULT '{}', created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME DEFAULT NULL)`,
-		`CREATE TABLE IF NOT EXISTS signing_records (id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL REFERENCES templates(id), fields_data TEXT, image_url TEXT, ip_address TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME DEFAULT NULL)`,
+		`CREATE TABLE IF NOT EXISTS template_pages (id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE, page_index INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', bg_image TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 800, height INTEGER NOT NULL DEFAULT 1000, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS signing_records (id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL REFERENCES templates(id), fields_data TEXT, image_url TEXT, image_urls TEXT NOT NULL DEFAULT '[]', ip_address TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME DEFAULT NULL)`,
 		`CREATE TABLE IF NOT EXISTS fonts (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT NOT NULL, display_name TEXT, original_filename TEXT, file_hash TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME DEFAULT NULL)`,
 		`CREATE TABLE IF NOT EXISTS admins (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE DEFAULT 'admin', password TEXT NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
-		`CREATE TABLE IF NOT EXISTS template_controls (id TEXT PRIMARY KEY, template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE, label TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'textbox', x REAL DEFAULT 0, y REAL DEFAULT 0, width REAL DEFAULT 200, height REAL DEFAULT 40, font_size INTEGER DEFAULT 20, font_family TEXT DEFAULT 'sans-serif', required INTEGER DEFAULT 0, preview_text TEXT DEFAULT '', check_size INTEGER DEFAULT 24, sort_order INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS template_controls (id TEXT PRIMARY KEY, template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE, page_id INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'textbox', x REAL DEFAULT 0, y REAL DEFAULT 0, width REAL DEFAULT 200, height REAL DEFAULT 40, font_size INTEGER DEFAULT 20, font_family TEXT DEFAULT 'sans-serif', required INTEGER DEFAULT 0, preview_text TEXT DEFAULT '', check_size INTEGER DEFAULT 24, sort_order INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS template_rules (id TEXT PRIMARY KEY, template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE, type TEXT NOT NULL, name TEXT DEFAULT '', target TEXT DEFAULT '', config_json TEXT NOT NULL DEFAULT '{}', sort_order INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS template_handwriting (id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL UNIQUE REFERENCES templates(id) ON DELETE CASCADE, font_family TEXT DEFAULT 'sans-serif', paper_enabled INTEGER DEFAULT 1, paper_opacity REAL DEFAULT 0.12, fiber_count INTEGER DEFAULT 200, dot_count INTEGER DEFAULT 800, global_tilt REAL DEFAULT 1, baseline_drift REAL DEFAULT 0.8, char_jitter REAL DEFAULT 2, char_rotation REAL DEFAULT 1.5, ink_opacity_min REAL DEFAULT 0.85, ink_opacity_max REAL DEFAULT 1.0, char_spacing REAL DEFAULT 1.5, ink_spots_enabled INTEGER DEFAULT 1, ink_spots_chance REAL DEFAULT 0.15, ink_spots_max INTEGER DEFAULT 2, shadow_blur REAL DEFAULT 0.8, checkbox_enabled INTEGER DEFAULT 1, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '{}')`,
@@ -1395,5 +1398,279 @@ func TestFontBatchLimitRejectNegative(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
+	}
+}
+
+func setupMultiPageTemplateTest(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	db := setupDB(t)
+	bgDir := t.TempDir()
+	if _, err := db.Exec("INSERT INTO templates (name, bg_image, width, height) VALUES ('multi', '', 800, 1000)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		rel := fmt.Sprintf("1/pages/page_%d.png", i)
+		if _, err := db.Exec(`INSERT INTO template_pages (id, template_id, page_index, name, bg_image, width, height)
+			VALUES (?, 1, ?, ?, ?, 800, 1000)`, i, i-1, fmt.Sprintf("第 %d 页", i), rel); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(bgDir, "1", "pages")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+		img.Set(0, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		f, err := os.Create(filepath.Join(dir, fmt.Sprintf("page_%d.png", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	return db, bgDir
+}
+
+func TestUpdateAndGetMultiPageTemplate(t *testing.T) {
+	db := setupDB(t)
+	db.Exec("INSERT INTO templates (name) VALUES ('multi')")
+	db.Exec("INSERT INTO template_pages (id, template_id, page_index, name, bg_image, width, height) VALUES (1, 1, 0, '第 1 页', '1/p1.png', 800, 1000)")
+	db.Exec("INSERT INTO template_pages (id, template_id, page_index, name, bg_image, width, height) VALUES (2, 1, 1, '第 2 页', '1/p2.png', 900, 1200)")
+
+	body := `{
+		"name":"多页模板",
+		"pages":[
+			{"id":1,"page_index":0,"name":"首页","bg_image":"1/p1.png","width":800,"height":1000},
+			{"id":2,"page_index":1,"name":"附页","bg_image":"1/p2.png","width":900,"height":1200}
+		],
+		"controls":[
+			{"id":"c1","label":"姓名","type":"textbox","page_id":1,"x":10,"y":20,"width":100,"height":30},
+			{"id":"c2","label":"同意","type":"checkbox","page_id":2,"x":30,"y":40,"width":20,"height":20}
+		],
+		"rules":[]
+	}`
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest("PUT", "/api/templates/1", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	UpdateTemplateHandler(db)(c)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Params = gin.Params{{Key: "id", Value: "1"}}
+	c2.Request = httptest.NewRequest("GET", "/api/templates/1", nil)
+	GetTemplateHandler(db)(c2)
+	if w2.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w2.Code, w2.Body.String())
+	}
+	var res struct {
+		Data struct {
+			Name     string                 `json:"name"`
+			BgImage  string                 `json:"bg_image"`
+			Width    int                    `json:"width"`
+			Height   int                    `json:"height"`
+			Pages    []models.TemplatePage  `json:"pages"`
+			Controls []models.Control       `json:"controls"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Data.Pages) != 2 {
+		t.Fatalf("expected 2 pages, got %d", len(res.Data.Pages))
+	}
+	if res.Data.Pages[0].Name != "首页" || res.Data.Pages[1].Name != "附页" {
+		t.Errorf("unexpected page names: %+v", res.Data.Pages)
+	}
+	if res.Data.BgImage != "1/p1.png" || res.Data.Width != 800 || res.Data.Height != 1000 {
+		t.Errorf("legacy fields not synced to first page: %+v", res.Data)
+	}
+	if len(res.Data.Controls) != 2 {
+		t.Fatalf("expected 2 controls, got %d", len(res.Data.Controls))
+	}
+	gotPages := map[string]int64{}
+	for _, ctl := range res.Data.Controls {
+		gotPages[ctl.ID] = ctl.PageID
+	}
+	if gotPages["c1"] != 1 || gotPages["c2"] != 2 {
+		t.Errorf("unexpected control page ids: %v", gotPages)
+	}
+}
+
+func TestListTemplatesIncludesPageCount(t *testing.T) {
+	db, _ := setupMultiPageTemplateTest(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/templates", nil)
+	ListTemplatesHandler(db)(c)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	data := decodePage(t, w.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("expected 1 template, got %d", len(items))
+	}
+	if got := items[0].(map[string]interface{})["page_count"].(float64); got != 2 {
+		t.Errorf("expected page_count 2, got %v", got)
+	}
+}
+
+func TestSignMultiPageCreatesImagePerPage(t *testing.T) {
+	db, bgDir := setupMultiPageTemplateTest(t)
+	outDir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(1, 1, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	body, _ := json.Marshal(map[string]interface{}{
+		"fields_data":      map[string]interface{}{"name": "multi"},
+		"page_text_layers": map[string]string{"1": dataURL, "2": dataURL},
+	})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest("POST", "/api/templates/1/sign", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	SignHandler(db, bgDir, outDir)(c)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Data struct {
+			RecordID  int64    `json:"record_id"`
+			ImageURL  string   `json:"image_url"`
+			ImageURLs []string `json:"image_urls"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Data.ImageURLs) != 2 {
+		t.Fatalf("expected 2 image_urls, got %v", res.Data.ImageURLs)
+	}
+	if res.Data.ImageURL != res.Data.ImageURLs[0] {
+		t.Errorf("image_url should equal first image_urls item")
+	}
+	for _, u := range res.Data.ImageURLs {
+		name := strings.TrimPrefix(u, "/static/output/")
+		if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
+			t.Errorf("expected output file %s: %v", name, err)
+		}
+	}
+	var stored string
+	db.QueryRow("SELECT image_urls FROM signing_records WHERE id=?", res.Data.RecordID).Scan(&stored)
+	var storedURLs []string
+	if err := json.Unmarshal([]byte(stored), &storedURLs); err != nil || len(storedURLs) != 2 {
+		t.Errorf("expected stored image_urls length 2, got %q (%v)", stored, err)
+	}
+
+	// Record API returns image_urls
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest("GET", "/api/records", nil)
+	ListRecordsHandler(db)(c2)
+	data := decodePage(t, w2.Body.Bytes())
+	items := data["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(items))
+	}
+	if got := len(items[0].(map[string]interface{})["image_urls"].([]interface{})); got != 2 {
+		t.Errorf("expected record image_urls length 2, got %d", got)
+	}
+}
+
+func TestExportImportMultiPageRoundTrip(t *testing.T) {
+	db, bgDir := setupMultiPageTemplateTest(t)
+	db.Exec(`INSERT INTO template_controls (id, template_id, page_id, label, type) VALUES ('c1', 1, 1, '姓名', 'textbox')`)
+	db.Exec(`INSERT INTO template_controls (id, template_id, page_id, label, type) VALUES ('c2', 1, 2, '同意', 'checkbox')`)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest("GET", "/api/templates/1/export", nil)
+	ExportTemplateHandler(db, bgDir, "") (c)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPage2 := false
+	var templateJSON []byte
+	for _, f := range zr.File {
+		if f.Name == "pages/page_2.png" {
+			foundPage2 = true
+		}
+		if f.Name == "template.json" {
+			rc, _ := f.Open()
+			templateJSON, _ = io.ReadAll(rc)
+			rc.Close()
+		}
+	}
+	if !foundPage2 {
+		t.Error("expected pages/page_2.png in export zip")
+	}
+	if !strings.Contains(string(templateJSON), `"export_version": "3.0"`) {
+		t.Errorf("expected export_version 3.0, got %s", string(templateJSON))
+	}
+
+	db2 := setupDB(t)
+	importBody := &bytes.Buffer{}
+	writer := multipart.NewWriter(importBody)
+	part, _ := writer.CreateFormFile("file", "multi.zip")
+	part.Write(w.Body.Bytes())
+	writer.Close()
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest("POST", "/api/templates/import", importBody)
+	c2.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ImportTemplateHandler(db2, t.TempDir())(c2)
+	if w2.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w2.Code, w2.Body.String())
+	}
+	var newID int64
+	db2.QueryRow("SELECT id FROM templates WHERE name='multi'").Scan(&newID)
+
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	c3.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(newID, 10)}}
+	c3.Request = httptest.NewRequest("GET", "/api/templates/"+strconv.FormatInt(newID, 10), nil)
+	GetTemplateHandler(db2)(c3)
+	if w3.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w3.Code, w3.Body.String())
+	}
+	var got struct {
+		Data struct {
+			Pages    []models.TemplatePage `json:"pages"`
+			Controls []models.Control      `json:"controls"`
+		} `json:"data"`
+	}
+	json.Unmarshal(w3.Body.Bytes(), &got)
+	if len(got.Data.Pages) != 2 {
+		t.Fatalf("expected 2 imported pages, got %d", len(got.Data.Pages))
+	}
+	pageIDs := map[int64]bool{}
+	for _, p := range got.Data.Pages {
+		pageIDs[p.ID] = true
+	}
+	if got.Data.Pages[0].Width != 800 || got.Data.Pages[1].BgImage == "" {
+		t.Errorf("unexpected imported page data: %+v", got.Data.Pages)
+	}
+	for _, ctl := range got.Data.Controls {
+		if !pageIDs[ctl.PageID] {
+			t.Errorf("control %s has page_id %d not in pages", ctl.ID, ctl.PageID)
+		}
 	}
 }

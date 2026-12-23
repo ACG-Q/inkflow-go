@@ -6,6 +6,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -42,11 +45,15 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 		}
 		db.QueryRow(countSQL, args...).Scan(&total)
 
-		dataSQL := "SELECT id, name, COALESCE(bg_image,''), created_at FROM templates WHERE deleted_at IS NULL"
+		dataSQL := `SELECT t.id, t.name, COALESCE(t.bg_image,''),
+			CASE WHEN (SELECT COUNT(*) FROM template_pages p WHERE p.template_id = t.id) > 0
+				THEN (SELECT COUNT(*) FROM template_pages p WHERE p.template_id = t.id) ELSE 1 END,
+			t.created_at
+			FROM templates t WHERE t.deleted_at IS NULL`
 		if keyword != "" {
-			dataSQL += " AND name LIKE ?"
+			dataSQL += " AND t.name LIKE ?"
 		}
-		dataSQL += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+		dataSQL += " ORDER BY t.created_at DESC LIMIT ? OFFSET ?"
 		queryArgs := make([]interface{}, len(args))
 		copy(queryArgs, args)
 		queryArgs = append(queryArgs, pageSize, offset)
@@ -61,7 +68,7 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 		items := []models.TemplateListItem{}
 		for rows.Next() {
 			var item models.TemplateListItem
-			rows.Scan(&item.ID, &item.Name, &item.BgImage, &item.CreatedAt)
+			rows.Scan(&item.ID, &item.Name, &item.BgImage, &item.PageCount, &item.CreatedAt)
 			items = append(items, item)
 		}
 		if err := rows.Err(); err != nil {
@@ -98,6 +105,11 @@ func CreateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		id, _ := result.LastInsertId()
+		if _, err := tx.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height)
+			VALUES (?, 0, '第 1 页', '', 800, 1000)`, id); err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
 
 		hw := models.DefaultHandwriting()
 		if req.Handwriting != nil {
@@ -149,7 +161,27 @@ func GetTemplateHandler(db *sql.DB) gin.HandlerFunc {
 
 		result := models.TemplateWithHandwriting{Template: t}
 
+		pages, err := queryPages(db, id)
+		if err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+		if len(pages) == 0 {
+			page, err := ensureDefaultPage(db, id)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			pages = []models.TemplatePage{page}
+		}
+		result.Pages = pages
+
 		result.Controls = queryControls(db, id)
+		for i := range result.Controls {
+			if result.Controls[i].PageID == 0 {
+				result.Controls[i].PageID = pages[0].ID
+			}
+		}
 		if result.Controls == nil {
 			result.Controls = []models.Control{}
 		}
@@ -176,6 +208,7 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			Height      *int                       `json:"height"`
 			Controls    *[]models.ControlRow       `json:"controls"`
 			Rules       *[]models.RuleRow          `json:"rules"`
+			Pages       *[]models.TemplatePage     `json:"pages"`
 			Handwriting *models.HandwritingConfig  `json:"handwriting"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -217,6 +250,119 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			}
 		}
 
+		pageIDMap := map[int64]int64{}
+		var defaultPageID int64
+		if req.Pages != nil {
+			incoming := *req.Pages
+			if len(incoming) == 0 {
+				Error(c, http.StatusBadRequest, 40001, "至少保留一页")
+				return
+			}
+			existingPages, err := queryPages(tx, id)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			existingSet := map[int64]bool{}
+			for _, p := range existingPages {
+				existingSet[p.ID] = true
+			}
+			kept := map[int64]bool{}
+			for i, page := range incoming {
+				name := page.Name
+				if name == "" {
+					name = fmt.Sprintf("第 %d 页", i+1)
+				}
+				w, h := page.Width, page.Height
+				if w <= 0 {
+					w = 800
+				}
+				if h <= 0 {
+					h = 1000
+				}
+				var actualID int64
+				if page.ID > 0 && existingSet[page.ID] {
+					actualID = page.ID
+					if _, err := tx.Exec(`UPDATE template_pages SET page_index=?, name=?, bg_image=?, width=?, height=? WHERE id=? AND template_id=?`,
+						i, name, page.BgImage, w, h, actualID, id); err != nil {
+						Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+						return
+					}
+				} else {
+					res, err := tx.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height) VALUES (?, ?, ?, ?, ?, ?)`,
+						id, i, name, page.BgImage, w, h)
+					if err != nil {
+						Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+						return
+					}
+					actualID, _ = res.LastInsertId()
+				}
+				kept[actualID] = true
+				pageIDMap[actualID] = actualID
+				if page.ID != 0 {
+					pageIDMap[page.ID] = actualID
+				}
+				if i == 0 {
+					defaultPageID = actualID
+				}
+			}
+			for oldID := range existingSet {
+				if kept[oldID] {
+					continue
+				}
+				if _, err := tx.Exec(`DELETE FROM template_pages WHERE id=? AND template_id=?`, oldID, id); err != nil {
+					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+					return
+				}
+			}
+			first := incoming[0]
+			firstW, firstH := first.Width, first.Height
+			if firstW <= 0 {
+				firstW = 800
+			}
+			if firstH <= 0 {
+				firstH = 1000
+			}
+			if _, err := tx.Exec(`UPDATE templates SET bg_image=?, width=?, height=? WHERE id=?`, first.BgImage, firstW, firstH, id); err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+		} else {
+			page, err := ensureDefaultPage(tx, id)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			defaultPageID = page.ID
+			pageIDMap[page.ID] = page.ID
+			if req.BgImage != nil || req.Width != nil || req.Height != nil {
+				bg := page.BgImage
+				w, h := page.Width, page.Height
+				if req.BgImage != nil {
+					bg = *req.BgImage
+				}
+				if req.Width != nil {
+					w = *req.Width
+				}
+				if req.Height != nil {
+					h = *req.Height
+				}
+				if _, err := tx.Exec(`UPDATE template_pages SET bg_image=?, width=?, height=? WHERE id=?`, bg, w, h, page.ID); err != nil {
+					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+					return
+				}
+			}
+		}
+
+		resolvePageID := func(raw int64) int64 {
+			if raw != 0 {
+				if mapped, ok := pageIDMap[raw]; ok {
+					return mapped
+				}
+			}
+			return defaultPageID
+		}
+
 		if req.Controls != nil {
 			if _, err := tx.Exec("DELETE FROM template_controls WHERE template_id=?", id); err != nil {
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
@@ -225,14 +371,21 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			for i, ctl := range *req.Controls {
 				ctl.TemplateID = id
 				ctl.SortOrder = i
+				ctl.PageID = resolvePageID(ctl.PageID)
 				if _, err := tx.Exec(`INSERT INTO template_controls
-					(id, template_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					ctl.ID, ctl.TemplateID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
+					(id, template_id, page_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					ctl.ID, ctl.TemplateID, ctl.PageID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
 					ctl.FontSize, ctl.FontFamily, boolToInt(&ctl.Required), ctl.PreviewText, ctl.CheckSize, ctl.SortOrder); err != nil {
 					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 					return
 				}
+			}
+		} else if req.Pages != nil {
+			if _, err := tx.Exec(`UPDATE template_controls SET page_id=? WHERE template_id=? AND page_id NOT IN (SELECT id FROM template_pages WHERE template_id=?)`,
+				defaultPageID, id, id); err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
 			}
 		}
 
@@ -384,11 +537,30 @@ func UploadTemplateFileHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			return
 		}
 
+		appendMode := c.PostForm("append") == "1"
 		dir := filepath.Join(bgImageDir, fmt.Sprintf("%d", id))
-		os.MkdirAll(dir, 0755)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
+			return
+		}
+		pagesDir := filepath.Join(dir, "pages")
+		stamp := time.Now().UnixNano()
+
+		type uploadedPage struct {
+			Rel    string
+			Target string
+			Width  int
+			Height int
+		}
+		var uploaded []uploadedPage
+		cleanupFiles := func() {
+			for _, p := range uploaded {
+				os.Remove(p.Target)
+			}
+		}
 
 		if ext == ".pdf" {
-			tmpPath := filepath.Join(dir, "_tmp_upload.pdf")
+			tmpPath := filepath.Join(dir, fmt.Sprintf("_tmp_upload_%d.pdf", stamp))
 			tmp, err := os.Create(tmpPath)
 			if err != nil {
 				Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
@@ -402,28 +574,60 @@ func UploadTemplateFileHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			}
 			tmp.Close()
 
-			outDir := filepath.Join(dir, "pages")
-			os.MkdirAll(outDir, 0755)
-			images, err := core.PDFToImages(tmpPath, outDir)
+			tmpPagesDir, err := os.MkdirTemp(dir, "pdf-")
+			if err != nil {
+				os.Remove(tmpPath)
+				Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
+				return
+			}
+			images, err := core.PDFToImages(tmpPath, tmpPagesDir)
 			os.Remove(tmpPath)
 			if err != nil {
+				os.RemoveAll(tmpPagesDir)
 				Error(c, http.StatusInternalServerError, 50003, "PDF 转换失败")
 				return
 			}
 			if len(images) == 0 {
+				os.RemoveAll(tmpPagesDir)
 				Error(c, http.StatusInternalServerError, 50003, "PDF 转换失败: 无页面")
 				return
 			}
 
-			bgRelPath := fmt.Sprintf("bg_images/%d/pages/page_1.png", id)
-			if _, err := db.Exec("UPDATE templates SET bg_image = ? WHERE id = ?", bgRelPath, id); err != nil {
-				os.RemoveAll(outDir)
-				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			if !appendMode {
+				os.RemoveAll(pagesDir)
+			}
+			if err := os.MkdirAll(pagesDir, 0755); err != nil {
+				os.RemoveAll(tmpPagesDir)
+				Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
 				return
 			}
-			Success(c, gin.H{"bg_image": bgRelPath, "all_pages": images})
+			for i, imgPath := range images {
+				fileName := fmt.Sprintf("page_%d.png", i+1)
+				if appendMode {
+					fileName = fmt.Sprintf("page_%d_%d.png", stamp, i+1)
+				}
+				target := filepath.Join(pagesDir, fileName)
+				if err := os.Rename(imgPath, target); err != nil {
+					cleanupFiles()
+					os.RemoveAll(tmpPagesDir)
+					Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
+					return
+				}
+				w, h := imageDimensions(target)
+				uploaded = append(uploaded, uploadedPage{
+					Rel:    fmt.Sprintf("bg_images/%d/pages/%s", id, fileName),
+					Target: target,
+					Width:  w,
+					Height: h,
+				})
+			}
+			os.RemoveAll(tmpPagesDir)
 		} else {
-			outPath := filepath.Join(dir, fmt.Sprintf("bg%s", ext))
+			fileName := fmt.Sprintf("bg%s", ext)
+			if appendMode {
+				fileName = fmt.Sprintf("bg_%d%s", stamp, ext)
+			}
+			outPath := filepath.Join(dir, fileName)
 			out, err := os.Create(outPath)
 			if err != nil {
 				Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
@@ -436,16 +640,111 @@ func UploadTemplateFileHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 				return
 			}
 			out.Close()
+			w, h := imageDimensions(outPath)
+			uploaded = append(uploaded, uploadedPage{
+				Rel:    fmt.Sprintf("bg_images/%d/%s", id, fileName),
+				Target: outPath,
+				Width:  w,
+				Height: h,
+			})
+		}
 
-			bgRelPath := fmt.Sprintf("bg_images/%d/bg%s", id, ext)
-			if _, err := db.Exec("UPDATE templates SET bg_image = ? WHERE id = ?", bgRelPath, id); err != nil {
-				os.Remove(outPath)
+		tx, err := db.Begin()
+		if err != nil {
+			cleanupFiles()
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+		defer tx.Rollback()
+
+		existingPages, err := queryPages(tx, id)
+		if err != nil {
+			cleanupFiles()
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+		if appendMode && len(existingPages) == 1 && existingPages[0].BgImage == "" {
+			if _, err := tx.Exec("DELETE FROM template_pages WHERE id=?", existingPages[0].ID); err != nil {
+				cleanupFiles()
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 				return
 			}
-			Success(c, gin.H{"bg_image": bgRelPath})
+			existingPages = nil
 		}
+		effectiveAppend := appendMode && len(existingPages) > 0
+		startIndex := 0
+		if effectiveAppend {
+			startIndex = len(existingPages)
+		} else {
+			if _, err := tx.Exec("DELETE FROM template_pages WHERE template_id=?", id); err != nil {
+				cleanupFiles()
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+		}
+
+		var firstNewPageID int64
+		for i, p := range uploaded {
+			idx := startIndex + i
+			res, err := tx.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height)
+				VALUES (?, ?, ?, ?, ?, ?)`,
+				id, idx, fmt.Sprintf("第 %d 页", idx+1), p.Rel, p.Width, p.Height)
+			if err != nil {
+				cleanupFiles()
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			if i == 0 {
+				firstNewPageID, _ = res.LastInsertId()
+			}
+		}
+
+		if !effectiveAppend {
+			if _, err := tx.Exec("UPDATE templates SET bg_image=?, width=?, height=? WHERE id=?",
+				uploaded[0].Rel, uploaded[0].Width, uploaded[0].Height, id); err != nil {
+				cleanupFiles()
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			if _, err := tx.Exec("UPDATE template_controls SET page_id=? WHERE template_id=?", firstNewPageID, id); err != nil {
+				cleanupFiles()
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			cleanupFiles()
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+
+		pages, err := queryPages(db, id)
+		if err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+		var bgImage string
+		db.QueryRow("SELECT COALESCE(bg_image,'') FROM templates WHERE id=?", id).Scan(&bgImage)
+		allPages := make([]string, 0, len(uploaded))
+		for _, p := range uploaded {
+			allPages = append(allPages, p.Rel)
+		}
+		Success(c, gin.H{"bg_image": bgImage, "pages": pages, "all_pages": allPages})
 	}
+}
+
+func imageDimensions(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 800, 1000
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 800, 1000
+	}
+	return cfg.Width, cfg.Height
 }
 
 func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.HandlerFunc {
@@ -467,6 +766,19 @@ func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.H
 			return
 		}
 
+		pages, err := queryPages(db, id)
+		if err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+		if len(pages) == 0 {
+			page, err := ensureDefaultPage(db, id)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			pages = []models.TemplatePage{page}
+		}
 		controls := queryControls(db, id)
 		rules := queryRules(db, id)
 		hw := queryHandwriting(db, id)
@@ -474,15 +786,54 @@ func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.H
 		buf := new(bytes.Buffer)
 		w := zip.NewWriter(buf)
 
+		pageIndexByID := make(map[int64]int, len(pages))
+		exportPages := make([]map[string]interface{}, 0, len(pages))
+		pageZipPaths := make(map[int]string, len(pages))
+		pageFiles := make(map[int][]byte, len(pages))
+		for i, p := range pages {
+			pageIndexByID[p.ID] = i
+			zipPath := ""
+			if p.BgImage != "" {
+				bgPath := resolveBgPath(bgImageDir, p.BgImage)
+				if bgPath != "" {
+					if bgData, err := os.ReadFile(bgPath); err == nil {
+						ext := filepath.Ext(p.BgImage)
+						if ext == "" {
+							ext = ".png"
+						}
+						zipPath = fmt.Sprintf("pages/page_%d%s", i+1, ext)
+						pageZipPaths[i] = zipPath
+						pageFiles[i] = bgData
+					}
+				}
+			}
+			exportPages = append(exportPages, map[string]interface{}{
+				"page_index": i,
+				"name":       p.Name,
+				"bg_image":   zipPath,
+				"width":      p.Width,
+				"height":     p.Height,
+			})
+		}
+		exportControls := make([]models.Control, len(controls))
+		copy(exportControls, controls)
+		for i := range exportControls {
+			idx, ok := pageIndexByID[exportControls[i].PageID]
+			if !ok {
+				idx = 0
+			}
+			exportControls[i].PageID = int64(idx)
+		}
 		exportData := map[string]interface{}{
-			"export_version": "2.0",
+			"export_version": "3.0",
 			"exported_at":    time.Now().UTC().Format(time.RFC3339),
 			"template": map[string]interface{}{
 				"name":      t.Name,
-				"bg_image":  t.BgImage,
-				"width":     t.Width,
-				"height":    t.Height,
-				"controls":  controls,
+				"bg_image":  pages[0].BgImage,
+				"width":     pages[0].Width,
+				"height":    pages[0].Height,
+				"pages":     exportPages,
+				"controls":  exportControls,
 				"rules":     rules,
 			},
 		}
@@ -493,13 +844,14 @@ func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.H
 		f, _ := w.Create("template.json")
 		f.Write(exportJSON)
 
-		if t.BgImage != "" {
-			bgPath := resolveBgPath(bgImageDir, t.BgImage)
-			if bgPath != "" {
-				if bgData, err := os.ReadFile(bgPath); err == nil {
-					bgEntry, _ := w.Create("bg_image/" + filepath.Base(t.BgImage))
-					bgEntry.Write(bgData)
-				}
+		for i := range pages {
+			data, ok := pageFiles[i]
+			if !ok {
+				continue
+			}
+			bgEntry, err := w.Create(pageZipPaths[i])
+			if err == nil {
+				bgEntry.Write(data)
 			}
 		}
 
@@ -587,6 +939,7 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 		var templateJSON []byte
 		var bgImageData []byte
 		var bgImageName string
+		pageFiles := make(map[string][]byte)
 		var fontsData map[string][]byte
 		var fontsMetaJSON []byte
 
@@ -599,6 +952,14 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 				}
 				templateJSON, _ = io.ReadAll(rc)
 				rc.Close()
+			} else if strings.HasPrefix(f.Name, "pages/") && !strings.HasSuffix(f.Name, "/") {
+				rc, err := f.Open()
+				if err != nil {
+					continue
+				}
+				data, _ := io.ReadAll(rc)
+				rc.Close()
+				pageFiles[f.Name] = data
 			} else if strings.HasPrefix(f.Name, "bg_image/") && !strings.HasSuffix(f.Name, "/") {
 				rc, err := f.Open()
 				if err != nil {
@@ -698,8 +1059,90 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 					if v, ok := cm["check_size"].(float64); ok {
 						ctl.CheckSize = int(v)
 					}
+					if v, ok := cm["page_id"].(float64); ok {
+						ctl.PageID = int64(v)
+					}
 					controls = append(controls, ctl)
 				}
+			}
+		}
+
+		type ImportedPage struct {
+			Name   string
+			Width  int
+			Height int
+			Data   []byte
+			Ext    string
+		}
+		importedPages := []ImportedPage{}
+		if pagesRaw, ok := tmplData["pages"].([]interface{}); ok && len(pagesRaw) > 0 {
+			for i, p := range pagesRaw {
+				pm, ok := p.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				pg := ImportedPage{Width: width, Height: height, Ext: ".png"}
+				if v, ok := pm["name"].(string); ok && v != "" {
+					pg.Name = v
+				}
+				if v, ok := pm["width"].(float64); ok && v > 0 {
+					pg.Width = int(v)
+				}
+				if v, ok := pm["height"].(float64); ok && v > 0 {
+					pg.Height = int(v)
+				}
+				bgName, _ := pm["bg_image"].(string)
+				if bgName != "" {
+					if data, ok := pageFiles[bgName]; ok {
+						pg.Data = data
+						if ext := filepath.Ext(bgName); ext != "" {
+							pg.Ext = ext
+						}
+					}
+				}
+				if pg.Data == nil {
+					prefix := fmt.Sprintf("pages/page_%d", i+1)
+					for name, data := range pageFiles {
+						if strings.HasPrefix(name, prefix) {
+							pg.Data = data
+							if ext := filepath.Ext(name); ext != "" {
+								pg.Ext = ext
+							}
+							break
+						}
+					}
+				}
+				if pg.Data == nil && i == 0 && len(bgImageData) > 0 {
+					pg.Data = bgImageData
+					if ext := filepath.Ext(bgImageName); ext != "" {
+						pg.Ext = ext
+					}
+				}
+				if pg.Name == "" {
+					pg.Name = fmt.Sprintf("第 %d 页", i+1)
+				}
+				importedPages = append(importedPages, pg)
+			}
+		}
+		if len(importedPages) == 0 {
+			pg := ImportedPage{
+				Name:   "第 1 页",
+				Width:  width,
+				Height: height,
+				Data:   bgImageData,
+				Ext:    ".png",
+			}
+			if ext := filepath.Ext(bgImageName); ext != "" {
+				pg.Ext = ext
+			}
+			importedPages = append(importedPages, pg)
+		}
+		if len(importedPages) > 0 {
+			if importedPages[0].Width > 0 {
+				width = importedPages[0].Width
+			}
+			if importedPages[0].Height > 0 {
+				height = importedPages[0].Height
 			}
 		}
 
@@ -745,24 +1188,15 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 		}
 		defer tx.Rollback()
 
-		var bgImageURL string
-		if len(bgImageData) > 0 && bgImageName != "" {
-			bgDir := filepath.Join(bgImageDir, "imported")
-			os.MkdirAll(bgDir, 0755)
-			bgPath := filepath.Join(bgDir, bgImageName)
-			if err := os.WriteFile(bgPath, bgImageData, 0644); err == nil {
-				bgImageURL = "bg_images/imported/" + bgImageName
-			}
-		}
-
 		var tmplID int64
+		var bgImageURL string
 		// Check if template with same name already exists
 		var existingID int64
 		err = tx.QueryRow("SELECT id FROM templates WHERE name = ? AND deleted_at IS NULL", name).Scan(&existingID)
 		if err == sql.ErrNoRows {
 			// Template name doesn't exist, create new
 			result, err := tx.Exec("INSERT INTO templates (name, width, height, bg_image) VALUES (?, ?, ?, ?)",
-				name, width, height, bgImageURL)
+				name, width, height, "")
 			if err != nil {
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 				return
@@ -772,15 +1206,63 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			// Template name exists, update existing template
 			tmplID = existingID
 			if _, err := tx.Exec("UPDATE templates SET width=?, height=?, bg_image=? WHERE id=?",
-				width, height, bgImageURL, tmplID); err != nil {
+				width, height, "", tmplID); err != nil {
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 				return
 			}
-			// Clear existing controls, rules, and handwriting for this template
+			// Clear existing pages, controls, rules, and handwriting for this template
+			tx.Exec("DELETE FROM template_pages WHERE template_id=?", tmplID)
 			tx.Exec("DELETE FROM template_controls WHERE template_id=?", tmplID)
 			tx.Exec("DELETE FROM template_rules WHERE template_id=?", tmplID)
 			tx.Exec("DELETE FROM template_handwriting WHERE template_id=?", tmplID)
 		} else {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
+
+		pageIDs := make([]int64, len(importedPages))
+		pageRel := ""
+		for i, pg := range importedPages {
+			if len(pg.Data) > 0 {
+				pagesDir := filepath.Join(bgImageDir, fmt.Sprintf("%d", tmplID), "pages")
+				if err := os.MkdirAll(pagesDir, 0755); err != nil {
+					Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
+					return
+				}
+				ext := pg.Ext
+				if ext == "" {
+					ext = ".png"
+				}
+				fileName := fmt.Sprintf("page_%d%s", i+1, ext)
+				if err := os.WriteFile(filepath.Join(pagesDir, fileName), pg.Data, 0644); err != nil {
+					Error(c, http.StatusInternalServerError, 50002, "文件写入失败")
+					return
+				}
+				pageRel = fmt.Sprintf("bg_images/%d/pages/%s", tmplID, fileName)
+			} else {
+				pageRel = ""
+			}
+			w, h := pg.Width, pg.Height
+			if w <= 0 {
+				w = 800
+			}
+			if h <= 0 {
+				h = 1000
+			}
+			res, err := tx.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height)
+				VALUES (?, ?, ?, ?, ?, ?)`, tmplID, i, pg.Name, pageRel, w, h)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			pageIDs[i], _ = res.LastInsertId()
+			if i == 0 {
+				bgImageURL = pageRel
+				width, height = w, h
+			}
+		}
+		if _, err := tx.Exec("UPDATE templates SET width=?, height=?, bg_image=? WHERE id=?",
+			width, height, bgImageURL, tmplID); err != nil {
 			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 			return
 		}
@@ -859,7 +1341,17 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			return
 		}
 
+		pageIDForIndex := func(idx int64) int64 {
+			if idx >= 0 && int(idx) < len(pageIDs) {
+				return pageIDs[idx]
+			}
+			if len(pageIDs) > 0 {
+				return pageIDs[0]
+			}
+			return 0
+		}
 		for i, ctl := range controls {
+			ctl.PageID = pageIDForIndex(ctl.PageID)
 			// Use UPSERT: check if control with same ID exists for this template
 			var ctlExists int
 			err := tx.QueryRow("SELECT COUNT(*) FROM template_controls WHERE id=? AND template_id=?", ctl.ID, tmplID).Scan(&ctlExists)
@@ -870,9 +1362,9 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			if ctlExists > 0 {
 				// Update existing control
 				if _, err := tx.Exec(`UPDATE template_controls
-					SET label=?, type=?, x=?, y=?, width=?, height=?, font_size=?, font_family=?, required=?, preview_text=?, check_size=?, sort_order=?
+					SET page_id=?, label=?, type=?, x=?, y=?, width=?, height=?, font_size=?, font_family=?, required=?, preview_text=?, check_size=?, sort_order=?
 					WHERE id=? AND template_id=?`,
-					ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
+					ctl.PageID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
 					ctl.FontSize, ctl.FontFamily, boolToInt(&ctl.Required), ctl.PreviewText, ctl.CheckSize, i,
 					ctl.ID, tmplID); err != nil {
 					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
@@ -881,9 +1373,9 @@ func ImportTemplateHandler(db *sql.DB, bgImageDir string) gin.HandlerFunc {
 			} else {
 				// Insert new control
 				if _, err := tx.Exec(`INSERT INTO template_controls
-					(id, template_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					ctl.ID, tmplID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
+					(id, template_id, page_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					ctl.ID, tmplID, ctl.PageID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
 					ctl.FontSize, ctl.FontFamily, boolToInt(&ctl.Required), ctl.PreviewText, ctl.CheckSize, i); err != nil {
 					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 					return
@@ -992,8 +1484,60 @@ func resolveBgPath(bgImageDir, dbPath string) string {
 	return ""
 }
 
+type dbtx interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+	Query(query string, args ...interface{}) (*sql.Rows, error)
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+func queryPages(q dbtx, templateID int64) ([]models.TemplatePage, error) {
+	rows, err := q.Query(`SELECT id, template_id, page_index, name, bg_image, width, height, created_at
+		FROM template_pages WHERE template_id=? ORDER BY page_index, id`, templateID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pages := []models.TemplatePage{}
+	for rows.Next() {
+		var p models.TemplatePage
+		if err := rows.Scan(&p.ID, &p.TemplateID, &p.PageIndex, &p.Name, &p.BgImage, &p.Width, &p.Height, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		pages = append(pages, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return pages, nil
+}
+
+func ensureDefaultPage(q dbtx, templateID int64) (models.TemplatePage, error) {
+	pages, err := queryPages(q, templateID)
+	if err != nil {
+		return models.TemplatePage{}, err
+	}
+	if len(pages) > 0 {
+		return pages[0], nil
+	}
+	res, err := q.Exec(`INSERT INTO template_pages (template_id, page_index, name, bg_image, width, height)
+		SELECT id, 0, '第 1 页', COALESCE(bg_image,''), COALESCE(width,800), COALESCE(height,1000)
+		FROM templates WHERE id=?`, templateID)
+	if err != nil {
+		return models.TemplatePage{}, err
+	}
+	pageID, _ := res.LastInsertId()
+	pages, err = queryPages(q, templateID)
+	if err != nil {
+		return models.TemplatePage{}, err
+	}
+	if len(pages) > 0 {
+		return pages[0], nil
+	}
+	return models.TemplatePage{ID: pageID, TemplateID: templateID, PageIndex: 0, Name: "第 1 页", Width: 800, Height: 1000}, nil
+}
+
 func queryControls(db *sql.DB, templateID int64) []models.Control {
-	rows, err := db.Query(`SELECT id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size
+	rows, err := db.Query(`SELECT id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, page_id
 		FROM template_controls WHERE template_id=? ORDER BY sort_order`, templateID)
 	if err != nil {
 		return nil
@@ -1003,7 +1547,7 @@ func queryControls(db *sql.DB, templateID int64) []models.Control {
 	for rows.Next() {
 		var c models.Control
 		var required int
-		if err := rows.Scan(&c.ID, &c.Label, &c.Type, &c.X, &c.Y, &c.Width, &c.Height, &c.FontSize, &c.FontFamily, &required, &c.PreviewText, &c.CheckSize); err != nil {
+		if err := rows.Scan(&c.ID, &c.Label, &c.Type, &c.X, &c.Y, &c.Width, &c.Height, &c.FontSize, &c.FontFamily, &required, &c.PreviewText, &c.CheckSize, &c.PageID); err != nil {
 			continue
 		}
 		c.Required = required == 1

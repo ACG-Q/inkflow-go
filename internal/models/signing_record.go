@@ -8,6 +8,7 @@ type SigningRecord struct {
 	TemplateName string    `json:"template_name,omitempty"`
 	FieldsData   string    `json:"fields_data"`
 	ImageURL     string    `json:"image_url"`
+	ImageURLs    []string  `json:"image_urls"`
 	IP           string    `json:"ip"`
 	CreatedAt    time.Time `json:"created_at"`
 }
