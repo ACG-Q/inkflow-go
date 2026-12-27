@@ -23,8 +23,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
-	_ "modernc.org/sqlite"
 	"inkflow-go/internal/models"
+	_ "modernc.org/sqlite"
 )
 
 func setupDB(t *testing.T) *sql.DB {
@@ -1185,7 +1185,7 @@ func TestCreateFontsBatchUploadsMultiple(t *testing.T) {
 	dir := fontBatchDir(t)
 
 	req := multipartRequest(t, "files", map[string][]byte{
-		"alpha.ttf": []byte("font-data-alpha"),
+		"alpha.ttf":  []byte("font-data-alpha"),
 		"beta.woff2": []byte("font-data-beta"),
 	})
 	w := httptest.NewRecorder()
@@ -1261,8 +1261,8 @@ func TestCreateFontsBatchInvalidExt(t *testing.T) {
 	dir := fontBatchDir(t)
 
 	req := multipartRequest(t, "files", map[string][]byte{
-		"ok.ttf":   []byte("good-font"),
-		"bad.txt":  []byte("not a font"),
+		"ok.ttf":  []byte("good-font"),
+		"bad.txt": []byte("not a font"),
 	})
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -1471,12 +1471,12 @@ func TestUpdateAndGetMultiPageTemplate(t *testing.T) {
 	}
 	var res struct {
 		Data struct {
-			Name     string                 `json:"name"`
-			BgImage  string                 `json:"bg_image"`
-			Width    int                    `json:"width"`
-			Height   int                    `json:"height"`
-			Pages    []models.TemplatePage  `json:"pages"`
-			Controls []models.Control       `json:"controls"`
+			Name     string                `json:"name"`
+			BgImage  string                `json:"bg_image"`
+			Width    int                   `json:"width"`
+			Height   int                   `json:"height"`
+			Pages    []models.TemplatePage `json:"pages"`
+			Controls []models.Control      `json:"controls"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w2.Body.Bytes(), &res); err != nil {
@@ -1699,7 +1699,7 @@ func TestExportImportMultiPageRoundTrip(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: "1"}}
 	c.Request = httptest.NewRequest("GET", "/api/templates/1/export", nil)
-	ExportTemplateHandler(db, bgDir, "") (c)
+	ExportTemplateHandler(db, bgDir, "")(c)
 	if w.Code != 200 {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
@@ -1773,5 +1773,51 @@ func TestExportImportMultiPageRoundTrip(t *testing.T) {
 		if !pageIDs[ctl.PageID] {
 			t.Errorf("control %s has page_id %d not in pages", ctl.ID, ctl.PageID)
 		}
+	}
+}
+
+func TestUpdateTemplatePersistsControlsAndRulesInOrder(t *testing.T) {
+	db := setupDB(t)
+	db.Exec("INSERT INTO templates (name) VALUES ('t')")
+	body := `{
+		"name":"t",
+		"controls":[
+			{"id":"c1","label":"A","type":"textbox","x":1,"y":2,"width":100,"height":30,"required":true},
+			{"id":"c2","label":"B","type":"checkbox","x":3,"y":4,"width":20,"height":20}
+		],
+		"rules":[
+			{"id":"r1","type":"show","name":"show c1","target":"c1","config":{"source":"c2"}},
+			{"id":"r2","type":"require","name":"require c2","target":"c2","config":{}}
+		]
+	}`
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest("PUT", "/api/templates/1", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	UpdateTemplateHandler(db)(c)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var ctlOrder string
+	if err := db.QueryRow("SELECT group_concat(id, ',') FROM (SELECT id FROM template_controls WHERE template_id=1 ORDER BY sort_order)").Scan(&ctlOrder); err != nil {
+		t.Fatal(err)
+	}
+	if ctlOrder != "c1,c2" {
+		t.Errorf("unexpected control order: %s", ctlOrder)
+	}
+	var ruleOrder, config string
+	if err := db.QueryRow("SELECT group_concat(id, ',') FROM (SELECT id FROM template_rules WHERE template_id=1 ORDER BY sort_order)").Scan(&ruleOrder); err != nil {
+		t.Fatal(err)
+	}
+	if ruleOrder != "r1,r2" {
+		t.Errorf("unexpected rule order: %s", ruleOrder)
+	}
+	if err := db.QueryRow("SELECT config_json FROM template_rules WHERE id='r1'").Scan(&config); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(config, `"source":"c2"`) {
+		t.Errorf("unexpected rule config: %s", config)
 	}
 }

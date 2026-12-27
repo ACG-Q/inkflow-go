@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -72,6 +73,69 @@ func TestPDFToImagesLazyInitConcurrent(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent PDFToImages failed: %v", err)
+	}
+}
+
+func multiPagePDF(t *testing.T, pages int) []byte {
+	t.Helper()
+	kids := make([]string, pages)
+	for i := range kids {
+		kids[i] = fmt.Sprintf("%d 0 R", i+3)
+	}
+	objects := [][]byte{
+		[]byte("<< /Type /Catalog /Pages 2 0 R >>"),
+		[]byte(fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), pages)),
+	}
+	for i := 0; i < pages; i++ {
+		objects = append(objects, []byte(fmt.Sprintf(
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 160] >>")))
+	}
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects))
+	for i, body := range objects {
+		offsets[i] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n", i+1)
+		buf.Write(body)
+		buf.WriteString("\nendobj\n")
+	}
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n", len(objects)+1)
+	buf.WriteString("0000000000 65535 f \n")
+	for _, off := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+	return buf.Bytes()
+}
+
+func TestPDFToImagesRendersAllPagesInOrder(t *testing.T) {
+	const pages = 5
+	pdfPath := filepath.Join(t.TempDir(), "multi.pdf")
+	if err := os.WriteFile(pdfPath, multiPagePDF(t, pages), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	images, err := PDFToImages(pdfPath, outDir)
+	if err != nil {
+		t.Fatalf("PDFToImages: %v", err)
+	}
+	if len(images) != pages {
+		t.Fatalf("expected %d images, got %d", pages, len(images))
+	}
+	for i, img := range images {
+		want := filepath.Join(outDir, fmt.Sprintf("page_%d.png", i+1))
+		if img != want {
+			t.Errorf("image %d: want %s, got %s", i, want, img)
+		}
+		info, err := os.Stat(img)
+		if err != nil {
+			t.Errorf("image %d missing: %v", i, err)
+			continue
+		}
+		if info.Size() == 0 {
+			t.Errorf("image %d is empty", i)
+		}
 	}
 }
 

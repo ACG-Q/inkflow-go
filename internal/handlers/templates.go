@@ -373,13 +373,19 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 				return
 			}
+			stmt, err := tx.Prepare(`INSERT INTO template_controls
+				(id, template_id, page_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			defer stmt.Close()
 			for i, ctl := range *req.Controls {
 				ctl.TemplateID = id
 				ctl.SortOrder = i
 				ctl.PageID = resolvePageID(ctl.PageID)
-				if _, err := tx.Exec(`INSERT INTO template_controls
-					(id, template_id, page_id, label, type, x, y, width, height, font_size, font_family, required, preview_text, check_size, sort_order)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := stmt.Exec(
 					ctl.ID, ctl.TemplateID, ctl.PageID, ctl.Label, ctl.Type, ctl.X, ctl.Y, ctl.Width, ctl.Height,
 					ctl.FontSize, ctl.FontFamily, boolToInt(&ctl.Required), ctl.PreviewText, ctl.CheckSize, ctl.SortOrder); err != nil {
 					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
@@ -399,6 +405,12 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 				return
 			}
+			stmt, err := tx.Prepare(`INSERT INTO template_rules (id, template_id, type, name, target, config_json, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
+			defer stmt.Close()
 			for i, rule := range *req.Rules {
 				rule.TemplateID = id
 				rule.SortOrder = i
@@ -407,7 +419,7 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 					b, _ := json.Marshal(rule.Config)
 					configJSON = string(b)
 				}
-				if _, err := tx.Exec(`INSERT INTO template_rules (id, template_id, type, name, target, config_json, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := stmt.Exec(
 					rule.ID, rule.TemplateID, rule.Type, rule.Name, rule.Target, configJSON, rule.SortOrder); err != nil {
 					Error(c, http.StatusInternalServerError, 50001, "数据库错误")
 					return

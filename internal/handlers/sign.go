@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"inkflow-go/internal/core"
 	"inkflow-go/internal/models"
 )
 
@@ -31,6 +32,7 @@ type SignRequest struct {
 	Handwriting    *models.HandwritingConfig `json:"handwriting,omitempty"`
 	RecordID       int64                     `json:"record_id,omitempty"`
 	SaveOnly       bool                      `json:"save_only,omitempty"`
+	PaperTexture   bool                      `json:"paper_texture,omitempty"`
 }
 
 type signOutcome struct {
@@ -67,6 +69,9 @@ func signFlightKey(templateID int64, req SignRequest, fieldsJSON []byte) string 
 	h.Write([]byte(strconv.FormatInt(req.RecordID, 10)))
 	if req.SaveOnly {
 		h.Write([]byte(":save_only"))
+	}
+	if req.PaperTexture {
+		h.Write([]byte(":paper_texture"))
 	}
 	return fmt.Sprintf("%d:%s", templateID, hex.EncodeToString(h.Sum(nil)))
 }
@@ -342,6 +347,9 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 
 		finalImg := image.NewRGBA(bgImg.Bounds())
 		draw.Draw(finalImg, finalImg.Bounds(), bgImg, bgImg.Bounds().Min, draw.Src)
+		if req.PaperTexture {
+			core.ApplyPaperTexture(finalImg, id)
+		}
 		draw.Draw(finalImg, textLayer.Bounds(), textLayer, textLayer.Bounds().Min, draw.Over)
 		outFileName := baseName
 		if i > 0 {
