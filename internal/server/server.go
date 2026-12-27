@@ -28,12 +28,7 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 	}
 	slog.Info("database initialized")
 
-	if err := core.InitPDFium(); err != nil {
-		slog.Warn("pdfium init failed, PDF upload will be unavailable", "error", err)
-	} else {
-		slog.Info("pdfium initialized")
-		defer core.ClosePDFium()
-	}
+	defer core.ClosePDFium()
 
 	handlers.InitJWT(cfg.JWTSecret)
 

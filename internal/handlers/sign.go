@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/draw"
 	"image/png"
 	"net/http"
 	"os"
@@ -30,6 +31,7 @@ type SignRequest struct {
 	PageTextLayers map[string]string         `json:"page_text_layers,omitempty"`
 	Handwriting    *models.HandwritingConfig `json:"handwriting,omitempty"`
 	RecordID       int64                     `json:"record_id,omitempty"`
+	SaveOnly       bool                      `json:"save_only,omitempty"`
 }
 
 type signOutcome struct {
@@ -64,6 +66,9 @@ func signFlightKey(templateID int64, req SignRequest, fieldsJSON []byte) string 
 	}
 	h.Write([]byte{0})
 	h.Write([]byte(strconv.FormatInt(req.RecordID, 10)))
+	if req.SaveOnly {
+		h.Write([]byte(":save_only"))
+	}
 	return fmt.Sprintf("%d:%s", templateID, hex.EncodeToString(h.Sum(nil)))
 }
 
@@ -138,7 +143,8 @@ func writePNGFile(path string, img image.Image) error {
 	if err != nil {
 		return err
 	}
-	if err := png.Encode(f, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(f, img); err != nil {
 		f.Close()
 		os.Remove(path)
 		return err
@@ -212,6 +218,9 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 	}
 
 	fieldsJSON, _ := json.Marshal(req.FieldsData)
+	if req.SaveOnly {
+		return saveOnlySign(db, id, req, fieldsJSON, ip)
+	}
 
 	type signPage struct {
 		ID        int64
@@ -336,17 +345,9 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		}
 
 		bgRGBA := image.NewRGBA(bgImg.Bounds())
-		for y := bgImg.Bounds().Min.Y; y < bgImg.Bounds().Max.Y; y++ {
-			for x := bgImg.Bounds().Min.X; x < bgImg.Bounds().Max.X; x++ {
-				bgRGBA.Set(x, y, bgImg.At(x, y))
-			}
-		}
+		draw.Draw(bgRGBA, bgImg.Bounds(), bgImg, bgImg.Bounds().Min, draw.Src)
 		textRGBA := image.NewRGBA(bgImg.Bounds())
-		for y := textLayer.Bounds().Min.Y; y < textLayer.Bounds().Max.Y; y++ {
-			for x := textLayer.Bounds().Min.X; x < textLayer.Bounds().Max.X; x++ {
-				textRGBA.Set(x, y, textLayer.At(x, y))
-			}
-		}
+		draw.Draw(textRGBA, textLayer.Bounds(), textLayer, textLayer.Bounds().Min, draw.Src)
 
 		finalImg := core.Compose(bgRGBA, textRGBA, id)
 		outFileName := baseName
@@ -424,6 +425,65 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		"record_id":  recordID,
 		"image_url":  imageURL,
 		"image_urls": imageURLs,
+	}}
+}
+
+func saveOnlySign(db *sql.DB, id int64, req SignRequest, fieldsJSON []byte, ip string) signOutcome {
+	lock := templateSignLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	fieldIDs, err := requiredFieldIDs(db, id)
+	if err != nil {
+		return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+	}
+	keyJSON, err := json.Marshal(requiredFieldKey(req.FieldsData, fieldIDs))
+	if err != nil {
+		return signOutcome{http.StatusBadRequest, 40001, "参数校验失败", nil}
+	}
+
+	updateID := req.RecordID
+	if updateID == 0 {
+		existingID, err := findRecordByRequiredKey(db, id, fieldIDs, keyJSON)
+		if err != nil {
+			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+		}
+		updateID = existingID
+	}
+
+	if updateID > 0 {
+		var imageURL, imageURLsJSON string
+		err = db.QueryRow("SELECT COALESCE(image_url,''), COALESCE(image_urls,'[]') FROM signing_records WHERE id = ? AND template_id = ? AND deleted_at IS NULL",
+			updateID, id).Scan(&imageURL, &imageURLsJSON)
+		if err == sql.ErrNoRows {
+			return signOutcome{http.StatusNotFound, 40003, "资源不存在", nil}
+		}
+		if err != nil {
+			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+		}
+		if _, err = db.Exec("UPDATE signing_records SET fields_data = ?, ip_address = ? WHERE id = ? AND template_id = ? AND deleted_at IS NULL",
+			string(fieldsJSON), ip, updateID, id); err != nil {
+			return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+		}
+		var urls []string
+		_ = json.Unmarshal([]byte(imageURLsJSON), &urls)
+		return signOutcome{http.StatusOK, 0, "success", gin.H{
+			"record_id":  updateID,
+			"image_url":  imageURL,
+			"image_urls": urls,
+		}}
+	}
+
+	result, err := db.Exec("INSERT INTO signing_records (template_id, fields_data, image_url, image_urls, ip_address) VALUES (?, ?, '', '[]', ?)",
+		id, string(fieldsJSON), ip)
+	if err != nil {
+		return signOutcome{http.StatusInternalServerError, 50001, "数据库错误", nil}
+	}
+	recordID, _ := result.LastInsertId()
+	return signOutcome{http.StatusOK, 0, "success", gin.H{
+		"record_id":  recordID,
+		"image_url":  "",
+		"image_urls": []string{},
 	}}
 }
 

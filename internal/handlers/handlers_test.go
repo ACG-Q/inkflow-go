@@ -1589,6 +1589,107 @@ func TestSignMultiPageCreatesImagePerPage(t *testing.T) {
 	}
 }
 
+func TestSignSaveOnlyStoresFieldsWithoutGeneratingImages(t *testing.T) {
+	db, bgDir := setupMultiPageTemplateTest(t)
+	outDir := t.TempDir()
+
+	post := func(payload map[string]interface{}) (int, struct {
+		Data struct {
+			RecordID  int64    `json:"record_id"`
+			ImageURL  string   `json:"image_url"`
+			ImageURLs []string `json:"image_urls"`
+		} `json:"data"`
+	}) {
+		body, _ := json.Marshal(payload)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Params = gin.Params{{Key: "id", Value: "1"}}
+		c.Request = httptest.NewRequest("POST", "/api/templates/1/sign", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		SignHandler(db, bgDir, outDir)(c)
+		var res struct {
+			Data struct {
+				RecordID  int64    `json:"record_id"`
+				ImageURL  string   `json:"image_url"`
+				ImageURLs []string `json:"image_urls"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode response: %v (%s)", err, w.Body.String())
+		}
+		return w.Code, res
+	}
+
+	code, res := post(map[string]interface{}{
+		"fields_data": map[string]interface{}{"name": "draft"},
+		"save_only":   true,
+	})
+	if code != 200 {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if res.Data.RecordID <= 0 {
+		t.Fatalf("expected record id, got %d", res.Data.RecordID)
+	}
+	if res.Data.ImageURL != "" || len(res.Data.ImageURLs) != 0 {
+		t.Fatalf("save_only should not generate images, got %+v", res.Data)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("save_only should not write output files, got %d", len(entries))
+	}
+
+	var storedFields string
+	if err := db.QueryRow("SELECT fields_data FROM signing_records WHERE id = ?", res.Data.RecordID).Scan(&storedFields); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(storedFields, `"draft"`) {
+		t.Errorf("expected saved draft fields, got %s", storedFields)
+	}
+
+	// Updating through record_id reuses the same record and keeps fields fresh.
+	code, updated := post(map[string]interface{}{
+		"fields_data": map[string]interface{}{"name": "final"},
+		"record_id":   res.Data.RecordID,
+		"save_only":   true,
+	})
+	if code != 200 || updated.Data.RecordID != res.Data.RecordID {
+		t.Fatalf("expected update to reuse record %d, got code=%d id=%d", res.Data.RecordID, code, updated.Data.RecordID)
+	}
+	if err := db.QueryRow("SELECT fields_data FROM signing_records WHERE id = ?", res.Data.RecordID).Scan(&storedFields); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(storedFields, `"final"`) {
+		t.Errorf("expected updated fields, got %s", storedFields)
+	}
+
+	// Generating images afterwards updates the same record instead of creating a new one.
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	code, signed := post(map[string]interface{}{
+		"fields_data":      map[string]interface{}{"name": "final"},
+		"record_id":        res.Data.RecordID,
+		"page_text_layers": map[string]string{"1": dataURL, "2": dataURL},
+	})
+	if code != 200 {
+		t.Fatalf("expected 200 signing, got %d", code)
+	}
+	if signed.Data.RecordID != res.Data.RecordID || len(signed.Data.ImageURLs) != 2 {
+		t.Fatalf("expected same record with 2 images, got id=%d urls=%v", signed.Data.RecordID, signed.Data.ImageURLs)
+	}
+	var count int
+	db.QueryRow("SELECT COUNT(*) FROM signing_records WHERE template_id = 1").Scan(&count)
+	if count != 1 {
+		t.Errorf("expected single record, got %d", count)
+	}
+}
+
 func TestExportImportMultiPageRoundTrip(t *testing.T) {
 	db, bgDir := setupMultiPageTemplateTest(t)
 	db.Exec(`INSERT INTO template_controls (id, template_id, page_id, label, type) VALUES ('c1', 1, 1, '姓名', 'textbox')`)
