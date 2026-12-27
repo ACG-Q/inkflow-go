@@ -1821,3 +1821,41 @@ func TestUpdateTemplatePersistsControlsAndRulesInOrder(t *testing.T) {
 		t.Errorf("unexpected rule config: %s", config)
 	}
 }
+
+func TestPaperTextureHandlerReturnsDeterministicPNG(t *testing.T) {
+	get := func(query string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/api/paper-texture?"+query, nil)
+		PaperTextureHandler()(c)
+		return w
+	}
+	w := get("w=64&h=48&v=1")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
+		t.Errorf("unexpected content type: %q", got)
+	}
+	if got := w.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Errorf("unexpected cache-control: %q", got)
+	}
+	img, err := png.Decode(bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 48 {
+		t.Errorf("unexpected bounds: %v", img.Bounds())
+	}
+	w2 := get("w=64&h=48")
+	if !bytes.Equal(w.Body.Bytes(), w2.Body.Bytes()) {
+		t.Error("texture response should be deterministic")
+	}
+
+	for _, q := range []string{"", "w=0&h=10", "w=abc&h=10", "w=9000&h=10", "w=3000&h=3000"} {
+		bad := get(q)
+		if bad.Code != http.StatusBadRequest {
+			t.Errorf("query %q: expected 400, got %d", q, bad.Code)
+		}
+	}
+}

@@ -348,7 +348,10 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		finalImg := image.NewRGBA(bgImg.Bounds())
 		draw.Draw(finalImg, finalImg.Bounds(), bgImg, bgImg.Bounds().Min, draw.Src)
 		if req.PaperTexture {
-			core.ApplyPaperTexture(finalImg, id)
+			if err := core.ApplyPaperTexture(finalImg); err != nil {
+				cleanupOutputs()
+				return signOutcome{http.StatusInternalServerError, 50002, "纹理生成失败", nil}
+			}
 		}
 		draw.Draw(finalImg, textLayer.Bounds(), textLayer, textLayer.Bounds().Min, draw.Over)
 		outFileName := baseName

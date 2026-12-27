@@ -82,6 +82,7 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 		api.GET("/templates/:id", handlers.GetTemplateHandler(database.DB))
 		api.GET("/records/:id", handlers.GetRecordHandler(database.DB))
 		api.GET("/fonts", handlers.ListFontsHandler(database.DB))
+		api.GET("/paper-texture", handlers.PaperTextureHandler())
 		api.POST("/templates/:id/sign", handlers.SignHandler(database.DB, cfg.BgImageDir(), cfg.OutputDir()))
 
 		auth := api.Group("")
