@@ -43,11 +43,13 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 			countSQL += " AND name LIKE ?"
 			args = append(args, "%"+keyword+"%")
 		}
-		db.QueryRow(countSQL, args...).Scan(&total)
+		if err := db.QueryRow(countSQL, args...).Scan(&total); err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
 
 		dataSQL := `SELECT t.id, t.name, COALESCE(t.bg_image,''),
-			CASE WHEN (SELECT COUNT(*) FROM template_pages p WHERE p.template_id = t.id) > 0
-				THEN (SELECT COUNT(*) FROM template_pages p WHERE p.template_id = t.id) ELSE 1 END,
+			COALESCE(NULLIF((SELECT COUNT(*) FROM template_pages p WHERE p.template_id = t.id), 0), 1),
 			t.created_at
 			FROM templates t WHERE t.deleted_at IS NULL`
 		if keyword != "" {
@@ -68,7 +70,10 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 		items := []models.TemplateListItem{}
 		for rows.Next() {
 			var item models.TemplateListItem
-			rows.Scan(&item.ID, &item.Name, &item.BgImage, &item.PageCount, &item.CreatedAt)
+			if err := rows.Scan(&item.ID, &item.Name, &item.BgImage, &item.PageCount, &item.CreatedAt); err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
 			items = append(items, item)
 		}
 		if err := rows.Err(); err != nil {
@@ -82,7 +87,7 @@ func ListTemplatesHandler(db *sql.DB) gin.HandlerFunc {
 func CreateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req struct {
-			Name       string                     `json:"name"`
+			Name        string                    `json:"name"`
 			Handwriting *models.HandwritingConfig `json:"handwriting"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -202,14 +207,14 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		var req struct {
-			Name        *string                    `json:"name"`
-			BgImage     *string                    `json:"bg_image"`
-			Width       *int                       `json:"width"`
-			Height      *int                       `json:"height"`
-			Controls    *[]models.ControlRow       `json:"controls"`
-			Rules       *[]models.RuleRow          `json:"rules"`
-			Pages       *[]models.TemplatePage     `json:"pages"`
-			Handwriting *models.HandwritingConfig  `json:"handwriting"`
+			Name        *string                   `json:"name"`
+			BgImage     *string                   `json:"bg_image"`
+			Width       *int                      `json:"width"`
+			Height      *int                      `json:"height"`
+			Controls    *[]models.ControlRow      `json:"controls"`
+			Rules       *[]models.RuleRow         `json:"rules"`
+			Pages       *[]models.TemplatePage    `json:"pages"`
+			Handwriting *models.HandwritingConfig `json:"handwriting"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
 			Error(c, http.StatusBadRequest, 40001, "参数校验失败")
@@ -414,7 +419,9 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 			// Read existing handwriting and merge with incoming values
 			existing := models.DefaultHandwriting()
 			var ef string
-			var ep float64; var epo float64; var efc, edc float64
+			var ep float64
+			var epo float64
+			var efc, edc float64
 			var egt, ebd, ecj, ecr, eimn, eimx, ecs, eisc, esc, esm, esb, ecb float64
 			err := tx.QueryRow(`SELECT COALESCE(font_family,'sans-serif'), paper_enabled, paper_opacity, fiber_count, dot_count,
 				global_tilt, baseline_drift, char_jitter, char_rotation,
@@ -426,7 +433,8 @@ func UpdateTemplateHandler(db *sql.DB) gin.HandlerFunc {
 				&egt, &ebd, &ecj, &ecr, &eimn, &eimx, &ecs, &eisc, &esc, &esm, &esb, &ecb)
 			if err == nil {
 				existing.FontFamily = models.SP(ef)
-				bp := ep != 0; existing.PaperEnabled = &bp
+				bp := ep != 0
+				existing.PaperEnabled = &bp
 				existing.PaperOpacity = models.FP(epo)
 				existing.FiberCount = models.IP(int(efc))
 				existing.DotCount = models.IP(int(edc))
@@ -828,13 +836,13 @@ func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.H
 			"export_version": "3.0",
 			"exported_at":    time.Now().UTC().Format(time.RFC3339),
 			"template": map[string]interface{}{
-				"name":      t.Name,
-				"bg_image":  pages[0].BgImage,
-				"width":     pages[0].Width,
-				"height":    pages[0].Height,
-				"pages":     exportPages,
-				"controls":  exportControls,
-				"rules":     rules,
+				"name":     t.Name,
+				"bg_image": pages[0].BgImage,
+				"width":    pages[0].Width,
+				"height":   pages[0].Height,
+				"pages":    exportPages,
+				"controls": exportControls,
+				"rules":    rules,
 			},
 		}
 		if hw != nil {
@@ -897,22 +905,22 @@ func ExportTemplateHandler(db *sql.DB, bgImageDir string, fontsDir string) gin.H
 
 		w.Close()
 
-	asciiName := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			return r
+		asciiName := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+				return r
+			}
+			return '_'
+		}, t.Name)
+		if asciiName == "" {
+			asciiName = "template"
 		}
-		return '_'
-	}, t.Name)
-	if asciiName == "" {
-		asciiName = "template"
-	}
-	asciiFilename := fmt.Sprintf("%s_%d.zip", asciiName, id)
+		asciiFilename := fmt.Sprintf("%s_%d.zip", asciiName, id)
 
-	utf8Filename := fmt.Sprintf("%s_%d.zip", t.Name, id)
-	encodedName := (&url.URL{Path: utf8Filename}).RequestURI()
+		utf8Filename := fmt.Sprintf("%s_%d.zip", t.Name, id)
+		encodedName := (&url.URL{Path: utf8Filename}).RequestURI()
 
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFilename, encodedName))
-	c.Data(http.StatusOK, "application/zip", buf.Bytes())
+		c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFilename, encodedName))
+		c.Data(http.StatusOK, "application/zip", buf.Bytes())
 	}
 }
 

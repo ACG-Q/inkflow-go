@@ -44,11 +44,12 @@ func TestPDFToImagesLazyInitConcurrent(t *testing.T) {
 	const workers = 4
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
+	baseDir := t.TempDir()
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			outDir := filepath.Join(t.TempDir(), fmt.Sprintf("out-%d", i))
+			outDir := filepath.Join(baseDir, fmt.Sprintf("out-%d", i))
 			if err := os.MkdirAll(outDir, 0o755); err != nil {
 				errs <- err
 				return

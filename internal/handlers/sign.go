@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"inkflow-go/internal/core"
 	"inkflow-go/internal/models"
 )
 
@@ -292,11 +291,8 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 		if !strings.HasPrefix(dataURL, "data:image/png;base64,") {
 			return nil, fmt.Errorf("invalid prefix")
 		}
-		imgData, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, "data:image/png;base64,"))
-		if err != nil {
-			return nil, err
-		}
-		layer, err := png.Decode(bytes.NewReader(imgData))
+		b64 := strings.TrimPrefix(dataURL, "data:image/png;base64,")
+		layer, err := png.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(b64)))
 		if err != nil {
 			return nil, err
 		}
@@ -344,12 +340,9 @@ func performSign(db *sql.DB, bgImageDir, outputDir string, id int64, req SignReq
 			return signOutcome{http.StatusBadRequest, 40001, "文本图层解码失败", nil}
 		}
 
-		bgRGBA := image.NewRGBA(bgImg.Bounds())
-		draw.Draw(bgRGBA, bgImg.Bounds(), bgImg, bgImg.Bounds().Min, draw.Src)
-		textRGBA := image.NewRGBA(bgImg.Bounds())
-		draw.Draw(textRGBA, textLayer.Bounds(), textLayer, textLayer.Bounds().Min, draw.Src)
-
-		finalImg := core.Compose(bgRGBA, textRGBA, id)
+		finalImg := image.NewRGBA(bgImg.Bounds())
+		draw.Draw(finalImg, finalImg.Bounds(), bgImg, bgImg.Bounds().Min, draw.Src)
+		draw.Draw(finalImg, textLayer.Bounds(), textLayer, textLayer.Bounds().Min, draw.Over)
 		outFileName := baseName
 		if i > 0 {
 			outFileName = strings.TrimSuffix(baseName, ".png") + fmt.Sprintf("_p%d.png", i+1)

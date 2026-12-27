@@ -53,15 +53,22 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 	if err != nil {
 		return fmt.Errorf("frontend assets not found: %w", err)
 	}
-	r.StaticFS("/assets", http.FS(assetsSub))
-	r.GET("/", func(c *gin.Context) {
-		data, err := fs.ReadFile(frontendSub, "index.html")
-		if err != nil {
+	indexHTML, indexErr := fs.ReadFile(frontendSub, "index.html")
+	serveIndex := func(c *gin.Context) {
+		if indexErr != nil {
 			c.JSON(500, gin.H{"code": 500, "message": "frontend not built", "data": nil})
 			return
 		}
-		c.Data(200, "text/html; charset=utf-8", data)
+		c.Header("Cache-Control", "no-cache")
+		c.Data(200, "text/html; charset=utf-8", indexHTML)
+	}
+	assets := r.Group("/assets")
+	assets.Use(func(c *gin.Context) {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.Next()
 	})
+	assets.StaticFS("/", http.FS(assetsSub))
+	r.GET("/", serveIndex)
 
 	api := r.Group("/api")
 	api.Use(handlers.RateLimit(cfg.RateLimit))
@@ -75,6 +82,7 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 		api.GET("/templates/:id", handlers.GetTemplateHandler(database.DB))
 		api.GET("/records/:id", handlers.GetRecordHandler(database.DB))
 		api.GET("/fonts", handlers.ListFontsHandler(database.DB))
+		api.POST("/templates/:id/sign", handlers.SignHandler(database.DB, cfg.BgImageDir(), cfg.OutputDir()))
 
 		auth := api.Group("")
 		auth.Use(handlers.AuthRequired())
@@ -100,8 +108,6 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 		}
 	}
 
-	r.POST("/api/templates/:id/sign", handlers.SignHandler(database.DB, cfg.BgImageDir(), cfg.OutputDir()))
-
 	r.NoRoute(func(c *gin.Context) {
 		path := c.Request.URL.Path
 		if len(path) >= 4 && path[:4] == "/api" {
@@ -112,12 +118,11 @@ func Run(cfg *config.Config, frontendFS embed.FS) error {
 			c.JSON(404, gin.H{"code": 404, "message": "not found", "data": nil})
 			return
 		}
-		data, err := fs.ReadFile(frontendSub, "index.html")
-		if err != nil {
+		if indexErr != nil {
 			c.JSON(404, gin.H{"code": 404, "message": "not found", "data": nil})
 			return
 		}
-		c.Data(200, "text/html; charset=utf-8", data)
+		serveIndex(c)
 	})
 
 	addr := fmt.Sprintf(":%d", cfg.Port)
@@ -184,6 +189,15 @@ func setupLogging(cfg *config.Config) {
 }
 
 func corsMiddleware(allowedOrigins string) gin.HandlerFunc {
+	wildcard := allowedOrigins == "*"
+	origins := map[string]struct{}{}
+	if !wildcard {
+		for _, a := range strings.Split(allowedOrigins, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				origins[a] = struct{}{}
+			}
+		}
+	}
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		if origin == "" {
@@ -192,17 +206,12 @@ func corsMiddleware(allowedOrigins string) gin.HandlerFunc {
 		}
 
 		allowed := false
-		if allowedOrigins == "*" {
+		if wildcard {
 			c.Header("Access-Control-Allow-Origin", "*")
 			allowed = true
-		} else {
-			for _, a := range strings.Split(allowedOrigins, ",") {
-				if strings.TrimSpace(a) == origin {
-					c.Header("Access-Control-Allow-Origin", origin)
-					allowed = true
-					break
-				}
-			}
+		} else if _, ok := origins[origin]; ok {
+			c.Header("Access-Control-Allow-Origin", origin)
+			allowed = true
 		}
 
 		if !allowed {

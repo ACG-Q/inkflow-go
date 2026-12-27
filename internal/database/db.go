@@ -3,15 +3,38 @@ package database
 import (
 	"database/sql"
 	"fmt"
-	"log/slog"
+	"strings"
+
 	_ "modernc.org/sqlite"
 )
 
 var DB *sql.DB
 
+// pragmaDSN appends connection-level PRAGMAs to the DSN so every pooled
+// connection gets them. Executing PRAGMA on *sql.DB only affects whichever
+// connection happens to serve that one statement.
+func pragmaDSN(dbPath string) string {
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	pragmas := []string{
+		"busy_timeout(5000)",
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"temp_store(MEMORY)",
+	}
+	parts := make([]string, 0, len(pragmas))
+	for _, p := range pragmas {
+		parts = append(parts, "_pragma="+p)
+	}
+	return dbPath + sep + strings.Join(parts, "&")
+}
+
 func Init(dbPath string) error {
 	var err error
-	DB, err = sql.Open("sqlite", dbPath)
+	DB, err = sql.Open("sqlite", pragmaDSN(dbPath))
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
 	}
@@ -20,19 +43,6 @@ func Init(dbPath string) error {
 
 	if err = DB.Ping(); err != nil {
 		return fmt.Errorf("ping db: %w", err)
-	}
-
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA synchronous=NORMAL",
-		"PRAGMA temp_store=MEMORY",
-	}
-	for _, p := range pragmas {
-		if _, err := DB.Exec(p); err != nil {
-			slog.Warn("pragma failed", "sql", p, "error", err)
-		}
 	}
 
 	return migrate()
@@ -87,7 +97,9 @@ func migrate() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_records_template_id ON signing_records(template_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_records_created_at ON signing_records(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_records_template_created ON signing_records(template_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_templates_deleted_at ON templates(deleted_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_templates_deleted_created ON templates(deleted_at, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_records_deleted_at ON signing_records(deleted_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_fonts_deleted_at ON fonts(deleted_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_fonts_file_hash ON fonts(file_hash)`,

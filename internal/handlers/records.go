@@ -65,7 +65,10 @@ func ListRecordsHandler(db *sql.DB) gin.HandlerFunc {
 			countSQL += " AND created_at <= ?"
 			args = append(args, end)
 		}
-		db.QueryRow(countSQL, args...).Scan(&total)
+		if err := db.QueryRow(countSQL, args...).Scan(&total); err != nil {
+			Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+			return
+		}
 
 		dataSQL := `SELECT sr.id, sr.template_id, COALESCE(t.name,''), COALESCE(sr.fields_data,'{}'), COALESCE(sr.image_url,''), COALESCE(sr.image_urls,'[]'), COALESCE(sr.ip_address,''), sr.created_at 
 			FROM signing_records sr LEFT JOIN templates t ON sr.template_id = t.id WHERE sr.deleted_at IS NULL`
@@ -94,7 +97,10 @@ func ListRecordsHandler(db *sql.DB) gin.HandlerFunc {
 		for rows.Next() {
 			var item models.SigningRecord
 			var imageURLsRaw string
-			rows.Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &imageURLsRaw, &item.IP, &item.CreatedAt)
+			if err := rows.Scan(&item.ID, &item.TemplateID, &item.TemplateName, &item.FieldsData, &item.ImageURL, &imageURLsRaw, &item.IP, &item.CreatedAt); err != nil {
+				Error(c, http.StatusInternalServerError, 50001, "数据库错误")
+				return
+			}
 			item.ImageURLs = parseRecordImageURLs(imageURLsRaw, item.ImageURL)
 			items = append(items, item)
 		}

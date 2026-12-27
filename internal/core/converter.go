@@ -16,21 +16,20 @@ import (
 var (
 	pdfiumMu   sync.RWMutex
 	pdfiumPool pdfium.Pool
-	pdfiumInst pdfium.Pdfium
 )
 
-func ensurePDFium() (pdfium.Pdfium, error) {
+func ensurePDFiumPool() (pdfium.Pool, error) {
 	pdfiumMu.RLock()
-	inst := pdfiumInst
+	pool := pdfiumPool
 	pdfiumMu.RUnlock()
-	if inst != nil {
-		return inst, nil
+	if pool != nil {
+		return pool, nil
 	}
 
 	pdfiumMu.Lock()
 	defer pdfiumMu.Unlock()
-	if pdfiumInst != nil {
-		return pdfiumInst, nil
+	if pdfiumPool != nil {
+		return pdfiumPool, nil
 	}
 
 	pool, err := webassembly.Init(webassembly.Config{
@@ -39,14 +38,9 @@ func ensurePDFium() (pdfium.Pdfium, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pdfium init: %w", err)
 	}
-	inst, err = pool.GetInstance(30 * time.Second)
-	if err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("pdfium instance: %w", err)
-	}
-	pdfiumPool, pdfiumInst = pool, inst
+	pdfiumPool = pool
 	slog.Info("pdfium initialized lazily")
-	return inst, nil
+	return pool, nil
 }
 
 func ClosePDFium() {
@@ -55,7 +49,6 @@ func ClosePDFium() {
 	if pdfiumPool != nil {
 		pdfiumPool.Close()
 		pdfiumPool = nil
-		pdfiumInst = nil
 	}
 }
 
@@ -64,10 +57,15 @@ func PDFToImages(path string, outDir string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read: %w", err)
 	}
-	inst, err := ensurePDFium()
+	pool, err := ensurePDFiumPool()
 	if err != nil {
 		return nil, err
 	}
+	inst, err := pool.GetInstance(30 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("pdfium instance: %w", err)
+	}
+	defer inst.Close()
 	doc, err := inst.OpenDocument(&requests.OpenDocument{File: &data})
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
