@@ -14,7 +14,7 @@ import (
 //go:embed frontend/dist
 var embeddedFS embed.FS
 
-var version = "0.1.1"
+var version = "0.1.2"
 
 const usage = `inkflow - 协议签署系统
 
